@@ -66,7 +66,7 @@ macOS offers no volume control for these outputs. The app uses a Core Audio proc
 
 ## Tuning
 
-A larger buffer lets the processor rest more, and a smaller one reduces audio delay. The default is 2048 frames, about 43 ms at 48 kHz. After changing a setting, choose **Restart Audio** in the menu.
+A larger buffer lets the processor rest more, and a smaller one reduces audio delay. The default is 2048 frames at 48 kHz, about 43 ms, and it scales up with higher sample rates. After changing a setting, choose **Restart Audio** in the menu.
 
     defaults write local.hdmivolume bufferFrames -int 1024
     defaults write local.hdmivolume driftCorrection -bool true    # only if you hear regular clicks

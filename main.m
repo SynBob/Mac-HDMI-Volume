@@ -87,9 +87,11 @@ static BOOL isDisplay(AudioObjectID dev) {
 
 // Each audio callback wakes the CPU, and frequent short wake-ups stop it reaching its
 // low-power states. Ask for fewer, larger buffers: 2048 frames is about 43 ms at 48 kHz.
-static void useLargeBuffers(AudioObjectID dev) {
+// The size is scaled by sample rate so that a buffer lasts equally long at 192 kHz.
+static void useLargeBuffers(AudioObjectID dev, double rate) {
     NSInteger wanted = [NSUserDefaults.standardUserDefaults integerForKey:@"bufferFrames"];
-    UInt32 frames = wanted > 0 ? (UInt32)MIN(wanted, 8192) : 2048;
+    double at48k = wanted > 0 ? MIN(wanted, 8192) : 2048;
+    UInt32 frames = (UInt32)(at48k * fmax(1, round(rate / 48000)));
     AudioValueRange range = {0};
     if (readProp(dev, kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, &range, sizeof range) == noErr
         && range.mMaximum > 0)
@@ -244,7 +246,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if ((err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &_aggregate)))
         return [self fail:@"create output" code:err];
 
-    useLargeBuffers(_aggregate);
+    useLargeBuffers(_aggregate, _format.mSampleRate);
 
     float gain = self.gainForDevice(uid);
     atomic_store(&gTarget, gain);
