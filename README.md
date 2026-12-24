@@ -6,7 +6,7 @@ When a Mac plays sound through a TV or monitor, macOS often greys out the volume
 
 <img src="docs/volume-bar.png" width="333" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="256" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+<img src="docs/menu.png" width="305" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
 
 It helps if:
 
@@ -61,6 +61,16 @@ macOS offers no volume control for these outputs. The app uses a Core Audio proc
 - Encoded surround (Dolby/DTS passthrough) can't be scaled.
 - Run only one app of this type at a time; two taps on one display can block each other.
 - Rebuilding changes the app's signature, so macOS asks for the permission again.
+- Some copy-protected audio can't be captured and may play at full volume.
+- Sound is delayed slightly by the audio buffer. See Tuning.
+
+## Tuning
+
+A larger buffer lets the processor rest more, and a smaller one reduces audio delay. The default is 2048 frames, about 43 ms at 48 kHz. After changing a setting, choose **Restart Audio** in the menu.
+
+    defaults write local.hdmivolume bufferFrames -int 1024
+    defaults write local.hdmivolume driftCorrection -bool true    # only if you hear regular clicks
+    defaults delete local.hdmivolume bufferFrames                 # back to the default
 
 ## Remove
 

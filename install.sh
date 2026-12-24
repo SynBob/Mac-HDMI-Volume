@@ -3,6 +3,7 @@
 #   bash install.sh             asks who to install for
 #   bash install.sh --user      just you        (~/Applications, no password)
 #   bash install.sh --all       everyone        (/Applications, asks for an admin password)
+#   bash install.sh --build     only builds     (./build, used by Homebrew)
 #   bash install.sh uninstall   removes the app, its permission and settings
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -37,7 +38,7 @@ case "$CHOICE" in
     if [ -e "$ALL_APP" ]; then sudo rm -rf "$ALL_APP"; fi
     defaults delete "$ID" >/dev/null 2>&1 || true
     echo "Removed HDMI Volume."; exit 0 ;;
-  --user|--all) ;;
+  --user|--all|--build) ;;
   "")
     if [ -t 0 ]; then
       echo "Install HDMI Volume for:"
@@ -53,7 +54,7 @@ case "$CHOICE" in
     else
       CHOICE=--user
     fi ;;
-  *) echo "Usage: bash install.sh [--user | --all | uninstall]"; exit 1 ;;
+  *) echo "Usage: bash install.sh [--user | --all | --build | uninstall]"; exit 1 ;;
 esac
 
 IFS=. read -r MAJOR MINOR _ <<< "$(sw_vers -productVersion).0"
@@ -76,7 +77,7 @@ cat > "$NEW/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>HDMIVolume</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.2</string>
@@ -91,6 +92,13 @@ xcrun clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.2 main.m \
 chmod -R a+rX "$NEW"
 codesign --force --sign - --identifier "$ID" "$NEW" 2>/dev/null
 codesign --verify "$NEW"
+
+if [ "$CHOICE" = --build ]; then
+  mkdir -p build
+  rm -rf "build/HDMI Volume.app"
+  ditto "$NEW" "build/HDMI Volume.app"
+  echo "Built build/HDMI Volume.app"; exit 0
+fi
 
 # Get the password, if one is needed, before touching the installed copy.
 # A shared copy also has to go when switching to "just me", or there would be two.

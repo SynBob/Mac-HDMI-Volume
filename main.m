@@ -85,6 +85,19 @@ static BOOL isDisplay(AudioObjectID dev) {
     return t == kAudioDeviceTransportTypeHDMI || t == kAudioDeviceTransportTypeDisplayPort;
 }
 
+// Each audio callback wakes the CPU, and frequent short wake-ups stop it reaching its
+// low-power states. Ask for fewer, larger buffers: 2048 frames is about 43 ms at 48 kHz.
+static void useLargeBuffers(AudioObjectID dev) {
+    NSInteger wanted = [NSUserDefaults.standardUserDefaults integerForKey:@"bufferFrames"];
+    UInt32 frames = wanted > 0 ? (UInt32)MIN(wanted, 8192) : 2048;
+    AudioValueRange range = {0};
+    if (readProp(dev, kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, &range, sizeof range) == noErr
+        && range.mMaximum > 0)
+        frames = (UInt32)fmin(range.mMaximum, fmax(range.mMinimum, frames));
+    AudioObjectPropertyAddress a = addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal);
+    AudioObjectSetPropertyData(dev, &a, 0, NULL, sizeof frames, &frames);   // optional: ignore failure
+}
+
 static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     return f->mFormatID == kAudioFormatLinearPCM && (f->mFormatFlags & kAudioFormatFlagIsFloat) &&
            f->mBitsPerChannel == 32;
@@ -111,7 +124,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     dispatch_source_t _timer;
     uint64_t _generation, _lastCallbacks;
     int _failures, _silentTicks;
-    BOOL _heardAudio;
+    BOOL _heardAudio, _suspicious;
 }
 
 - (instancetype)init {
@@ -215,6 +228,8 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if (!isFloatPCM(&tapFormat) || !isFloatPCM(&_format))
         return @"Encoded (non-PCM) audio can't be scaled";
 
+    // The tap and the output share the display's clock, so resampling isn't normally needed.
+    BOOL drift = [NSUserDefaults.standardUserDefaults boolForKey:@"driftCorrection"];
     NSDictionary *config = @{
         @kAudioAggregateDeviceNameKey: @"HDMI Volume",
         @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
@@ -223,11 +238,13 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
         @kAudioAggregateDeviceMainSubDeviceKey: uid,
         @kAudioAggregateDeviceSubDeviceListKey: @[ @{ @kAudioSubDeviceUIDKey: uid } ],
         @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: desc.UUID.UUIDString,
-                                                @kAudioSubTapDriftCompensationKey: @YES } ],
+                                                @kAudioSubTapDriftCompensationKey: @(drift) } ],
         @kAudioAggregateDeviceTapAutoStartKey: @YES,
     };
     if ((err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &_aggregate)))
         return [self fail:@"create output" code:err];
+
+    useLargeBuffers(_aggregate);
 
     float gain = self.gainForDevice(uid);
     atomic_store(&gTarget, gain);
@@ -279,6 +296,8 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if (atomic_exchange(&gPeak, 0) > 0) { _heardAudio = YES; _silentTicks = 0; }
     else if (flowing) _silentTicks++;
     suspicious = !_heardAudio && _silentTicks >= 3;
+    if (suspicious == _suspicious) return;
+    _suspicious = suspicious;
     dispatch_async(dispatch_get_main_queue(), ^{ if (self.onSilence) self.onSilence(suspicious); });
 }
 @end
