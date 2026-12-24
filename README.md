@@ -1,0 +1,75 @@
+# HDMI Volume for Mac
+
+Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys, a menu bar slider and mute.
+
+When a Mac plays sound through a TV or monitor, macOS often greys out the volume slider and the volume keys stop working. This small menu bar app brings them back by adjusting the sound in software, as Windows and Linux do. It needs macOS 14.2 or later and installs no drivers.
+
+<img src="docs/volume-bar.png" width="333" alt="On-screen HDMI volume bar on a Mac">
+
+<img src="docs/menu.png" width="256" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+
+It helps if:
+
+- the Mac volume slider is greyed out over HDMI or DisplayPort
+- the volume keys don't work with a TV or external monitor
+- the TV sends sound to a DAC, receiver or soundbar at a fixed level, for example over optical
+
+## Install
+
+In Terminal:
+
+    git clone https://github.com/b0bgh0sh/mac-hdmi-volume.git
+    cd mac-hdmi-volume
+    bash install.sh
+
+It needs Apple's Command Line Tools (`xcode-select --install`). The installer asks who the app is for:
+
+- **Just me** puts it in `~/Applications` and needs no password.
+- **All users** puts it in `/Applications` and asks for an admin password. Each person opens it and allows the permission in their own account.
+
+To skip the question, use `bash install.sh --user` or `bash install.sh --all`.
+
+macOS asks for one permission, **System Audio Recording**. It lets the app read the sound going to the display so it can turn it down. The prompt may wait until something plays.
+
+The volume keys need no permission.
+
+## Use
+
+- Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
+- Each display remembers its own level. A new display starts at 50%.
+- The app only acts when the current output is HDMI or DisplayPort and has no volume control of its own. Other outputs, such as a USB DAC, are left alone.
+- Quitting returns the display to full volume, so turn the TV or monitor down first.
+
+## Questions
+
+**Why can't my Mac control the volume over HDMI?**
+HDMI and DisplayPort outputs usually don't report a volume control to macOS, so it disables the slider instead of scaling the sound itself.
+
+**Does it change the TV's own volume?**
+No. It lowers the sound before it leaves the Mac, so it works even if the TV ignores volume commands. The TV remote still works separately.
+
+**Does it work with a USB DAC?**
+It leaves USB audio devices alone. A DAC connected through the TV is controlled, because the Mac sees the TV as the output.
+
+## How it works
+
+macOS offers no volume control for these outputs. The app uses a Core Audio process tap to capture and mute the sound going to the display, scales it, and plays it to the same display through a private aggregate device. There is no driver or kernel extension, and nothing is recorded.
+
+## Limits
+
+- The app sees the volume keys but can't hide them from macOS, so macOS may also show its own "unavailable" volume symbol.
+- Encoded surround (Dolby/DTS passthrough) can't be scaled.
+- Run only one app of this type at a time; two taps on one display can block each other.
+- Rebuilding changes the app's signature, so macOS asks for the permission again.
+
+## Remove
+
+    bash install.sh uninstall
+
+## Files
+
+`main.m` is the app, `hv_dsp.h` is the audio math, `AppIcon.icns` is the icon, and `install.sh` builds and installs.
+
+## Licence
+
+MIT, see `LICENSE`. The Core Audio setup draws on [MonitorKeys](https://github.com/mevlut-geredeli/MonitorKeys), also MIT; its notice is in `THIRD_PARTY_NOTICES.md`.

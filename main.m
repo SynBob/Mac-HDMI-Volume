@@ -1,0 +1,606 @@
+// HDMI Volume: software volume for HDMI/DisplayPort outputs on macOS 14.2+.
+// A muting Core Audio tap captures what is sent to the display; we scale it and
+// play it back to the same display through a private aggregate device.
+#import <Cocoa/Cocoa.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <stdatomic.h>
+#include "hv_dsp.h"
+
+#pragma mark - Audio thread
+
+static _Atomic float gTarget = 0, gPeak = 0;
+static _Atomic uint64_t gCallbacks = 0;
+static float gGain = 0, gSmoothing = 0.004f;   // written by the engine only while IO is stopped
+
+static uint32_t channelsOf(const AudioBufferList *list, HVChannel *ch, BOOL clear) {
+    uint32_t n = 0;
+    if (!list) return 0;
+    for (UInt32 b = 0; b < list->mNumberBuffers; b++) {
+        const AudioBuffer *buf = &list->mBuffers[b];
+        if (!buf->mData || !buf->mNumberChannels) continue;
+        if (clear) memset(buf->mData, 0, buf->mDataByteSize);
+        for (UInt32 c = 0; c < buf->mNumberChannels && n < HV_MAX_CH; c++, n++) {
+            ch[n].data = (float *)buf->mData + c;
+            ch[n].stride = buf->mNumberChannels;
+            ch[n].frames = buf->mDataByteSize / (UInt32)(sizeof(float) * buf->mNumberChannels);
+        }
+    }
+    return n;
+}
+
+static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *input,
+                       const AudioTimeStamp *inTime, AudioBufferList *output,
+                       const AudioTimeStamp *outTime, void *ctx) {
+    HVChannel in[HV_MAX_CH], out[HV_MAX_CH];
+    uint32_t nIn = channelsOf(input, in, NO), nOut = channelsOf(output, out, YES);
+    float peak = hv_process(in, nIn, out, nOut, &gGain,
+                            atomic_load_explicit(&gTarget, memory_order_relaxed), gSmoothing);
+    if (peak > atomic_load_explicit(&gPeak, memory_order_relaxed))
+        atomic_store_explicit(&gPeak, peak, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
+    return noErr;
+}
+
+#pragma mark - Core Audio helpers
+
+static AudioObjectPropertyAddress addr(AudioObjectPropertySelector s, AudioObjectPropertyScope scope) {
+    return (AudioObjectPropertyAddress){ s, scope, kAudioObjectPropertyElementMain };
+}
+
+static OSStatus readProp(AudioObjectID obj, AudioObjectPropertySelector s,
+                         AudioObjectPropertyScope scope, void *value, UInt32 size) {
+    AudioObjectPropertyAddress a = addr(s, scope);
+    return AudioObjectGetPropertyData(obj, &a, 0, NULL, &size, value);
+}
+
+static NSString *readString(AudioObjectID obj, AudioObjectPropertySelector s) {
+    CFStringRef str = NULL;
+    if (readProp(obj, s, kAudioObjectPropertyScopeGlobal, &str, sizeof str) != noErr || !str) return nil;
+    return CFBridgingRelease(str);
+}
+
+static AudioObjectID defaultOutput(void) {
+    AudioObjectID dev = kAudioObjectUnknown;
+    readProp(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice,
+             kAudioObjectPropertyScopeGlobal, &dev, sizeof dev);
+    return dev;
+}
+
+static BOOL hasHardwareVolume(AudioObjectID dev) {
+    for (UInt32 el = 0; el <= 2; el++) {
+        AudioObjectPropertyAddress a = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, el };
+        Boolean settable = false;
+        if (AudioObjectHasProperty(dev, &a) &&
+            AudioObjectIsPropertySettable(dev, &a, &settable) == noErr && settable) return YES;
+    }
+    return NO;
+}
+
+static BOOL isDisplay(AudioObjectID dev) {
+    UInt32 t = 0;
+    readProp(dev, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, &t, sizeof t);
+    return t == kAudioDeviceTransportTypeHDMI || t == kAudioDeviceTransportTypeDisplayPort;
+}
+
+static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
+    return f->mFormatID == kAudioFormatLinearPCM && (f->mFormatFlags & kAudioFormatFlagIsFloat) &&
+           f->mBitsPerChannel == 32;
+}
+
+#pragma mark - Engine (everything here runs on `queue`)
+
+@interface Engine : NSObject
+@property (nonatomic, readonly) dispatch_queue_t queue;
+// Called on the main thread. uid is nil when no display is being controlled.
+@property (nonatomic, copy) void (^onChange)(NSString *uid, NSString *name, NSString *problem);
+@property (nonatomic, copy) void (^onSilence)(BOOL suspicious);
+@property (nonatomic, copy) float (^gainForDevice)(NSString *uid);
+- (void)begin;
+- (void)restart;
+- (void)shutdown;
+@end
+
+@implementation Engine {
+    AudioObjectID _device, _tap, _aggregate;
+    AudioDeviceIOProcID _proc;
+    AudioStreamBasicDescription _format;
+    AudioObjectPropertyListenerBlock _formatListener;
+    dispatch_source_t _timer;
+    uint64_t _generation, _lastCallbacks;
+    int _failures, _silentTicks;
+    BOOL _heardAudio;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) _queue = dispatch_queue_create("hdmivolume.engine", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+
+- (void)begin {
+    dispatch_async(_queue, ^{
+        AudioObjectPropertySelector watched[] = { kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices };
+        for (int i = 0; i < 2; i++) {
+            AudioObjectPropertyAddress a = addr(watched[i], kAudioObjectPropertyScopeGlobal);
+            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, self->_queue,
+                ^(UInt32 n, const AudioObjectPropertyAddress *p) {
+                    self->_failures = 0;
+                    [self evaluateAfter:0.3];
+                });
+        }
+        self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
+        dispatch_source_set_timer(self->_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                  2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+        dispatch_source_set_event_handler(self->_timer, ^{ [self checkForSilence]; });
+        dispatch_resume(self->_timer);
+        [self evaluate];
+    });
+}
+
+- (void)restart {
+    dispatch_async(_queue, ^{ self->_failures = 0; [self stop]; [self evaluate]; });
+}
+
+- (void)shutdown {   // waits briefly; process exit releases the tap anyway
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(_queue, ^{ [self stop]; dispatch_semaphore_signal(done); });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+}
+
+- (void)evaluateAfter:(double)seconds {   // coalesces bursts of device notifications
+    uint64_t g = ++_generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), _queue, ^{
+        if (g == self->_generation) [self evaluate];
+    });
+}
+
+- (void)evaluate {
+    AudioObjectID dev = defaultOutput();
+    if (dev == kAudioObjectUnknown || !isDisplay(dev) || hasHardwareVolume(dev)) {
+        [self stop];
+        [self report:nil name:dev ? readString(dev, kAudioObjectPropertyName) : nil problem:nil];
+        return;
+    }
+    if (_proc && dev == _device) {
+        AudioStreamBasicDescription f = {0};
+        readProp(dev, kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput, &f, sizeof f);
+        if (f.mSampleRate == _format.mSampleRate && f.mChannelsPerFrame == _format.mChannelsPerFrame) return;
+    }
+    [self stop];
+    NSString *name = readString(dev, kAudioObjectPropertyName) ?: @"Display";
+    NSString *problem = [self start:dev];
+    if (problem) {
+        [self stop];
+        [self report:nil name:name problem:problem];
+        if (++_failures <= 5) [self evaluateAfter:2];
+        return;
+    }
+    _failures = 0;
+    [self report:readString(dev, kAudioDevicePropertyDeviceUID) name:name problem:nil];
+}
+
+- (void)report:(NSString *)uid name:(NSString *)name problem:(NSString *)problem {
+    dispatch_async(dispatch_get_main_queue(), ^{ if (self.onChange) self.onChange(uid, name, problem); });
+}
+
+// Returns nil on success, otherwise a message for the menu.
+- (NSString *)start:(AudioObjectID)dev {
+    NSString *uid = readString(dev, kAudioDevicePropertyDeviceUID);
+    if (!uid) return @"The display's audio device has no identifier";
+
+    // Our own playback must be excluded, or the tap would feed back into itself.
+    pid_t pid = getpid();
+    AudioObjectID me = kAudioObjectUnknown;
+    UInt32 size = sizeof me;
+    AudioObjectPropertyAddress a = addr(kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal);
+    OSStatus err = AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &me);
+    if (err || me == kAudioObjectUnknown) return @"Core Audio isn't ready yet";
+
+    // Tapping this device only leaves audio going to any other device untouched.
+    CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:@[ @(me) ]
+                                                                andDeviceUID:uid withStream:0];
+    desc.name = @"HDMI Volume";
+    desc.privateTap = YES;
+    desc.muteBehavior = CATapMutedWhenTapped;   // originals return if we stop or crash
+    if ((err = AudioHardwareCreateProcessTap(desc, &_tap))) return [self fail:@"create tap" code:err];
+
+    AudioStreamBasicDescription tapFormat = {0};
+    _format = (AudioStreamBasicDescription){0};
+    if ((err = readProp(_tap, kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, &tapFormat, sizeof tapFormat)))
+        return [self fail:@"read tap format" code:err];
+    if ((err = readProp(dev, kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput, &_format, sizeof _format)))
+        return [self fail:@"read display format" code:err];
+    if (!isFloatPCM(&tapFormat) || !isFloatPCM(&_format))
+        return @"Encoded (non-PCM) audio can't be scaled";
+
+    NSDictionary *config = @{
+        @kAudioAggregateDeviceNameKey: @"HDMI Volume",
+        @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceIsStackedKey: @NO,
+        @kAudioAggregateDeviceMainSubDeviceKey: uid,
+        @kAudioAggregateDeviceSubDeviceListKey: @[ @{ @kAudioSubDeviceUIDKey: uid } ],
+        @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: desc.UUID.UUIDString,
+                                                @kAudioSubTapDriftCompensationKey: @YES } ],
+        @kAudioAggregateDeviceTapAutoStartKey: @YES,
+    };
+    if ((err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &_aggregate)))
+        return [self fail:@"create output" code:err];
+
+    float gain = self.gainForDevice(uid);
+    atomic_store(&gTarget, gain);
+    gGain = gain;
+    gSmoothing = hv_smoothing(_format.mSampleRate);
+    atomic_store(&gPeak, 0);
+    _lastCallbacks = atomic_load(&gCallbacks);
+    _silentTicks = 0;
+
+    if ((err = AudioDeviceCreateIOProcID(_aggregate, render, NULL, &_proc))) return [self fail:@"create callback" code:err];
+    if ((err = AudioDeviceStart(_aggregate, _proc))) return [self fail:@"start audio" code:err];
+
+    _device = dev;
+    __weak Engine *weak = self;
+    _formatListener = ^(UInt32 n, const AudioObjectPropertyAddress *p) { [weak evaluateAfter:0.3]; };
+    AudioObjectPropertyAddress f = addr(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput);
+    AudioObjectAddPropertyListenerBlock(dev, &f, _queue, _formatListener);
+    return nil;
+}
+
+- (NSString *)fail:(NSString *)step code:(OSStatus)err {
+    return [NSString stringWithFormat:@"Couldn't %@ (error %d)", step, (int)err];
+}
+
+- (void)stop {
+    if (_formatListener) {
+        AudioObjectPropertyAddress f = addr(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput);
+        AudioObjectRemovePropertyListenerBlock(_device, &f, _queue, _formatListener);
+        _formatListener = nil;
+    }
+    if (_proc) {
+        AudioDeviceStop(_aggregate, _proc);
+        AudioDeviceDestroyIOProcID(_aggregate, _proc);
+        _proc = NULL;
+    }
+    if (_aggregate) { AudioHardwareDestroyAggregateDevice(_aggregate); _aggregate = 0; }
+    if (_tap) { AudioHardwareDestroyProcessTap(_tap); _tap = 0; }
+    _device = kAudioObjectUnknown;
+}
+
+// Without permission macOS reports success but delivers only zeros, so flag a stream
+// that is running yet has never carried sound. It may be real silence: hint, don't act.
+- (void)checkForSilence {
+    if (!_proc) return;
+    uint64_t calls = atomic_load(&gCallbacks);
+    BOOL flowing = calls != _lastCallbacks;
+    _lastCallbacks = calls;
+    BOOL suspicious = NO;
+    if (atomic_exchange(&gPeak, 0) > 0) { _heardAudio = YES; _silentTicks = 0; }
+    else if (flowing) _silentTicks++;
+    suspicious = !_heardAudio && _silentTicks >= 3;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (self.onSilence) self.onSilence(suspicious); });
+}
+@end
+
+#pragma mark - On-screen level
+
+// A plain rounded bar: accent-coloured fill on a faint track, with no border.
+@interface LevelBar : NSView
+@property (nonatomic) double value;   // 0...1
+@end
+
+@implementation LevelBar
+- (void)setValue:(double)value { _value = fmin(1, fmax(0, value)); self.needsDisplay = YES; }
+- (void)drawRect:(NSRect)dirty {
+    NSRect r = self.bounds;
+    CGFloat radius = r.size.height / 2;
+    NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
+    [[NSColor.labelColor colorWithAlphaComponent:0.15] setFill];
+    [track fill];
+    if (_value <= 0) return;
+    [track addClip];                  // keeps low levels inside the rounded end
+    r.size.width *= _value;
+    [NSColor.controlAccentColor setFill];
+    NSRectFill(r);
+}
+@end
+
+// macOS greys a slider's fill inside a menu, so draw the bar here. The knob stays standard.
+@interface AccentSliderCell : NSSliderCell
+@end
+
+@implementation AccentSliderCell
+- (void)drawBarInside:(NSRect)r flipped:(BOOL)flipped {
+    CGFloat radius = r.size.height / 2;
+    NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
+    [[NSColor.labelColor colorWithAlphaComponent:0.15] setFill];
+    [track fill];
+    if (!self.enabled) return;
+    [NSGraphicsContext saveGraphicsState];
+    [track addClip];
+    r.size.width = fmax(0, NSMidX([self knobRectFlipped:flipped]) - r.origin.x);
+    [NSColor.controlAccentColor setFill];
+    NSRectFill(r);
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+@interface HUD : NSObject
+- (void)showLevel:(float)level muted:(BOOL)muted;
+@end
+
+@implementation HUD { NSPanel *_panel; NSImageView *_icon; LevelBar *_bar; uint64_t _token; }
+- (void)build {
+    NSRect r = NSMakeRect(0, 0, 260, 48);
+    _panel = [[NSPanel alloc] initWithContentRect:r
+                                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                         backing:NSBackingStoreBuffered defer:NO];
+    _panel.level = NSScreenSaverWindowLevel;
+    _panel.opaque = NO;
+    _panel.backgroundColor = NSColor.clearColor;
+    _panel.ignoresMouseEvents = YES;
+    _panel.hidesOnDeactivate = NO;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:r];
+    bg.material = NSVisualEffectMaterialHUDWindow;
+    bg.state = NSVisualEffectStateActive;
+    // Mask the material itself: clipping only its layer can leave light corners.
+    NSImage *mask = [NSImage imageWithSize:r.size flipped:NO drawingHandler:^BOOL(NSRect m) {
+        [NSColor.blackColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:m xRadius:16 yRadius:16] fill];
+        return YES;
+    }];
+    bg.maskImage = mask;
+    _icon = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 12, 28, 24)];
+    _bar = [[LevelBar alloc] initWithFrame:NSMakeRect(52, 21, 192, 6)];
+    [bg addSubview:_icon];
+    [bg addSubview:_bar];
+    _panel.contentView = bg;
+}
+- (void)showLevel:(float)level muted:(BOOL)muted {
+    if (!_panel) [self build];
+    BOOL off = muted || level <= 0;
+    _icon.image = [NSImage imageWithSystemSymbolName:off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
+                            accessibilityDescription:@"Volume"];
+    _bar.value = muted ? 0 : level;
+    NSRect s = NSScreen.mainScreen.visibleFrame;
+    [_panel setFrameOrigin:NSMakePoint(NSMidX(s) - 130, NSMaxY(s) - 72)];
+    [_panel orderFrontRegardless];
+    [_panel invalidateShadow];
+    uint64_t t = ++_token;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (t == self->_token) [self->_panel orderOut:nil];
+    });
+}
+@end
+
+#pragma mark - App (main thread)
+
+static float savedLevel(NSString *uid) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"levels"][uid];
+    return n ? fminf(1, fmaxf(0, n.floatValue)) : 0.5f;   // new displays start at 50%
+}
+
+@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@end
+
+@implementation App {
+    Engine *_engine;
+    HUD *_hud;
+    NSStatusItem *_item;
+    NSMenuItem *_status, *_mute, *_permission, *_login;
+    NSSlider *_slider;
+    NSString *_uid, *_name, *_problem;
+    _Atomic BOOL _muted;
+    float _level;
+    BOOL _suspicious;
+    id _globalKeys, _localKeys;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    _level = 0.5f;
+    _hud = [HUD new];
+    [self buildMenu];
+
+    _engine = [Engine new];
+    __weak App *weak = self;
+    _engine.gainForDevice = ^float(NSString *uid) {
+        App *s = weak;
+        return (s && s->_muted) ? 0 : hv_gain(savedLevel(uid));
+    };
+    _engine.onChange = ^(NSString *uid, NSString *name, NSString *problem) { [weak device:uid name:name problem:problem]; };
+    _engine.onSilence = ^(BOOL s) { [weak silence:s]; };
+    [_engine begin];
+
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [weak restart:nil]; });
+        }];
+
+    [self watchVolumeKeys];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note { [_engine shutdown]; }
+
+#pragma mark Volume
+
+- (void)device:(NSString *)uid name:(NSString *)name problem:(NSString *)problem {
+    _uid = uid; _name = name; _problem = problem;
+    if (uid) _level = savedLevel(uid);
+    [self apply];
+}
+
+- (void)silence:(BOOL)suspicious {
+    if (suspicious != _suspicious) { _suspicious = suspicious; [self refresh]; }
+}
+
+- (void)apply {
+    if (_uid) atomic_store(&gTarget, _muted ? 0 : hv_gain(_level));
+    [self refresh];
+}
+
+- (void)setLevel:(float)level {
+    if (!_uid) return;
+    _level = fminf(1, fmaxf(0, level));
+    _muted = NO;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [([d dictionaryForKey:@"levels"] ?: @{}) mutableCopy];
+    all[_uid] = @(_level);
+    [d setObject:all forKey:@"levels"];
+    [self apply];
+}
+
+- (void)handleKey:(int)key repeat:(BOOL)repeat fine:(BOOL)fine {
+    if (!_uid || (key != 0 && key != 1 && key != 7)) return;
+    if (key == 7) { if (!repeat) [self toggleMute:nil]; }
+    else {
+        float step = fine ? 1.0f / 64 : 1.0f / 16;                // same steps as macOS
+        [self setLevel:roundf(_level / step + (key == 0 ? 1 : -1)) * step];
+    }
+    [_hud showLevel:_level muted:_muted];
+}
+
+- (void)toggleMute:(id)sender { _muted = !_muted; [self apply]; }
+- (void)slide:(NSSlider *)s { [self setLevel:s.floatValue]; }
+- (void)restart:(id)sender { [_engine restart]; }
+
+#pragma mark Volume keys
+
+// Media keys arrive as "system defined" events, which a passive monitor can see without
+// Accessibility permission. It can't hide them from macOS, which has nothing to adjust here.
+- (void)watchVolumeKeys {
+    __weak App *weak = self;
+    void (^seen)(NSEvent *) = ^(NSEvent *e) {
+        if (e.subtype != 8) return;                       // 8 = media/volume keys
+        if (((e.data1 >> 8) & 0xff) != 0x0a) return;      // key-down only
+        NSEventModifierFlags fine = NSEventModifierFlagShift | NSEventModifierFlagOption;
+        [weak handleKey:(int)((e.data1 >> 16) & 0xffff)   // 0 up, 1 down, 7 mute
+                 repeat:e.data1 & 1 fine:(e.modifierFlags & fine) == fine];
+    };
+    _globalKeys = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskSystemDefined handler:seen];
+    _localKeys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined
+                                                       handler:^NSEvent *(NSEvent *e) { seen(e); return e; }];
+}
+
+#pragma mark Menu
+
+- (NSMenuItem *)add:(NSString *)title action:(SEL)action to:(NSMenu *)menu {
+    NSMenuItem *i = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    i.target = self;
+    [menu addItem:i];
+    return i;
+}
+
+- (void)buildMenu {
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    NSMenu *m = [NSMenu new];
+    m.autoenablesItems = NO;
+    m.delegate = self;
+    _status = [self add:@"Starting…" action:NULL to:m];
+    _status.enabled = NO;
+
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 30)];
+    _slider = [[NSSlider alloc] initWithFrame:NSMakeRect(16, 4, 208, 22)];
+    _slider.cell = [AccentSliderCell new];     // set first: a new cell resets the rest
+    _slider.minValue = 0;
+    _slider.maxValue = 1;
+    _slider.target = self;
+    _slider.action = @selector(slide:);
+    _slider.continuous = YES;
+    [box addSubview:_slider];
+    NSMenuItem *row = [NSMenuItem new];
+    row.view = box;
+    [m addItem:row];
+
+    _mute = [self add:@"Mute" action:@selector(toggleMute:) to:m];
+    [m addItem:NSMenuItem.separatorItem];
+    _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
+    [self add:@"Restart Audio" action:@selector(restart:) to:m];
+    _login = [self add:@"Open at Login" action:@selector(toggleLogin:) to:m];
+    [m addItem:NSMenuItem.separatorItem];
+    [self add:@"Quit (display returns to full volume)" action:@selector(quit:) to:m];
+    _item.menu = m;
+    [self refresh];
+}
+
+- (void)menuWillOpen:(NSMenu *)menu { [self refresh]; }
+
+- (void)refresh {
+    BOOL on = _uid != nil, off = _muted || _level <= 0;
+    if (_problem) _status.title = [NSString stringWithFormat:@"%@: %@", _name ?: @"Display", _problem];
+    else if (on) _status.title = [NSString stringWithFormat:@"%@: %@", _name,
+                     _muted ? @"Muted" : [NSString stringWithFormat:@"%d%%", (int)lroundf(_level * 100)]];
+    else _status.title = [NSString stringWithFormat:@"Not needed for %@", _name ?: @"this output"];
+    _slider.enabled = on;
+    _slider.floatValue = _level;
+    _mute.enabled = on;
+    _mute.state = _muted ? NSControlStateValueOn : NSControlStateValueOff;
+    _permission.hidden = !(on && _suspicious);
+    _login.state = self.opensAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
+    _item.button.image = [NSImage imageWithSystemSymbolName:on && off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
+                                  accessibilityDescription:@"HDMI Volume"];
+    _item.button.appearsDisabled = !on;
+}
+
+- (void)openAudioPrivacy:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:
+        [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+}
+
+// macOS can refuse to register a login item for an app that isn't notarized. In that case
+// a per-user launch agent opens the app instead. It uses the bundle ID, so it survives a move.
+- (NSURL *)agentURL {
+    return [NSURL fileURLWithPath:[@"~/Library/LaunchAgents/local.hdmivolume.login.plist" stringByExpandingTildeInPath]];
+}
+
+- (BOOL)opensAtLogin {
+    return SMAppService.mainAppService.status == SMAppServiceStatusEnabled ||
+           [NSFileManager.defaultManager fileExistsAtPath:self.agentURL.path];
+}
+
+- (void)toggleLogin:(id)sender {
+    SMAppService *s = SMAppService.mainAppService;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *agent = self.agentURL;
+    NSError *err = nil;
+    BOOL ok = YES;
+    if (self.opensAtLogin) {
+        if (s.status == SMAppServiceStatusEnabled) ok = [s unregisterAndReturnError:&err];
+        if (ok && [files fileExistsAtPath:agent.path]) ok = [files removeItemAtURL:agent error:&err];
+    } else if (![s registerAndReturnError:&err]) {
+        if (s.status == SMAppServiceStatusRequiresApproval) {
+            // It was switched off in System Settings, and only the user can switch it back on.
+            [SMAppService openSystemSettingsLoginItems];
+        } else {
+            err = nil;
+            NSDictionary *plist = @{
+                @"Label": @"local.hdmivolume.login",
+                @"ProgramArguments": @[ @"/usr/bin/open", @"-g", @"-b", @"local.hdmivolume" ],
+                @"RunAtLoad": @YES,
+                @"AssociatedBundleIdentifiers": @[ @"local.hdmivolume" ],
+            };
+            ok = [files createDirectoryAtURL:agent.URLByDeletingLastPathComponent
+                 withIntermediateDirectories:YES attributes:nil error:&err] &&
+                 [plist writeToURL:agent error:&err];
+        }
+    }
+    if (!ok && err) [[NSAlert alertWithError:err] runModal];
+    [self refresh];
+}
+
+- (void)quit:(id)sender { [NSApp terminate:nil]; }
+@end
+
+int main(void) {
+    @autoreleasepool {
+        static App *app;
+        NSApplication *a = NSApplication.sharedApplication;
+        [a setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        app = [App new];
+        a.delegate = app;
+        [a run];
+    }
+    return 0;
+}
