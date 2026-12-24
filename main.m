@@ -426,7 +426,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     NSRect r = self.bounds;
     CGFloat radius = r.size.height / 2;
     NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
-    [[NSColor.labelColor colorWithAlphaComponent:0.15] setFill];
+    [[NSColor.whiteColor colorWithAlphaComponent:0.45] setFill];
     [track fill];
     if (_value <= 0) return;
     [track addClip];                  // keeps low levels inside the rounded end
@@ -459,14 +459,74 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 }
 @end
 
+typedef NS_ENUM(NSInteger, BarPosition) {   // saved by number: add new ones at the end
+    BarLowerMiddle, BarLowerLeft, BarLowerRight, BarTopMiddle, BarTopLeft, BarTopRight, BarPositions
+};
+static NSString *const kBarPosition = @"barPosition";
+
+static BarPosition barPosition(void) {
+    NSInteger p = [NSUserDefaults.standardUserDefaults integerForKey:kBarPosition];
+    return p > 0 && p < BarPositions ? p : BarLowerMiddle;
+}
+
+// Kept away from the very top, where macOS draws its own volume display and would cover ours.
+static NSPoint barOrigin(NSRect screen, NSRect visible, NSSize bar, BarPosition p) {
+    BOOL top = p >= BarTopMiddle;
+    CGFloat x = NSMidX(screen) - bar.width / 2;
+    if (p == BarLowerLeft || p == BarTopLeft) x = NSMinX(visible) + 24;
+    if (p == BarLowerRight || p == BarTopRight) x = NSMaxX(visible) - bar.width - 24;
+    return NSMakePoint(x, top ? NSMaxY(visible) - bar.height - 90 : NSMinY(screen) + 140);
+}
+
 @interface HUD : NSObject
 - (void)showLevel:(float)level muted:(BOOL)muted;
 @end
 
-@implementation HUD { NSPanel *_panel; NSImageView *_icon; LevelBar *_bar; uint64_t _token; }
+// Sized and shaped like the macOS volume display. The margin gives the glass edge room,
+// so the window doesn't clip the rounded ends.
+static const CGFloat kBarWidth = 307, kBarHeight = 65, kBarMargin = 16;
+
+// Where the Liquid Glass slider in System Settings sits: 0 is clearest, 1 most opaque.
+// The key is undocumented, so if it's missing assume opaque, which is readable everywhere.
+static double glassTint(void) {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"NSGlassTintAmount"];
+    return [v isKindOfClass:NSNumber.class] ? [v doubleValue] : 1;
+}
+
+@implementation HUD { NSPanel *_panel; NSView *_glass; NSImageView *_icon; LevelBar *_bar; uint64_t _token; }
+
+// Liquid Glass on macOS 26 and later. It's looked up by name so that the app still builds
+// with older developer tools, and earlier systems get the classic blurred material.
+- (NSView *)backgroundWithContent:(NSView *)content {
+    NSRect r = content.frame;
+    CGFloat radius = r.size.height / 2;
+    Class glassClass = NSClassFromString(@"NSGlassEffectView");
+    if ([glassClass instancesRespondToSelector:@selector(setContentView:)] &&
+        [glassClass instancesRespondToSelector:NSSelectorFromString(@"setCornerRadius:")]) {
+        NSView *glass = [[glassClass alloc] initWithFrame:r];
+        [glass setValue:@(radius) forKey:@"cornerRadius"];
+        [glass setValue:content forKey:@"contentView"];
+        if ([glassClass instancesRespondToSelector:NSSelectorFromString(@"setStyle:")]) _glass = glass;
+        _panel.hasShadow = NO;        // glass draws its own edge
+        return glass;
+    }
+    NSVisualEffectView *blur = [[NSVisualEffectView alloc] initWithFrame:r];
+    blur.material = NSVisualEffectMaterialHUDWindow;
+    blur.state = NSVisualEffectStateActive;
+    // Mask the material itself: clipping only its layer can leave light corners.
+    blur.maskImage = [NSImage imageWithSize:r.size flipped:NO drawingHandler:^BOOL(NSRect m) {
+        [NSColor.blackColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:m xRadius:radius yRadius:radius] fill];
+        return YES;
+    }];
+    [blur addSubview:content];
+    return blur;
+}
+
 - (void)build {
-    NSRect r = NSMakeRect(0, 0, 260, 48);
-    _panel = [[NSPanel alloc] initWithContentRect:r
+    NSRect r = NSMakeRect(0, 0, kBarWidth, kBarHeight);
+    NSRect window = NSMakeRect(0, 0, kBarWidth + 2 * kBarMargin, kBarHeight + 2 * kBarMargin);
+    _panel = [[NSPanel alloc] initWithContentRect:window
                                        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                          backing:NSBackingStoreBuffered defer:NO];
     _panel.level = NSScreenSaverWindowLevel;
@@ -476,31 +536,37 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     _panel.hidesOnDeactivate = NO;
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
         NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
-    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:r];
-    bg.material = NSVisualEffectMaterialHUDWindow;
-    bg.state = NSVisualEffectStateActive;
-    // Mask the material itself: clipping only its layer can leave light corners.
-    NSImage *mask = [NSImage imageWithSize:r.size flipped:NO drawingHandler:^BOOL(NSRect m) {
-        [NSColor.blackColor setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:m xRadius:16 yRadius:16] fill];
-        return YES;
-    }];
-    bg.maskImage = mask;
-    _icon = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 12, 28, 24)];
-    _bar = [[LevelBar alloc] initWithFrame:NSMakeRect(52, 21, 192, 6)];
-    [bg addSubview:_icon];
-    [bg addSubview:_bar];
-    _panel.contentView = bg;
+    // Dark glass, whatever the system theme: light glass adds a white haze that macOS's bar lacks.
+    _panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSView *content = [[NSView alloc] initWithFrame:r];
+    _icon = [[NSImageView alloc] initWithFrame:NSMakeRect(17, 12, 44, 41)];
+    _icon.imageAlignment = NSImageAlignLeft;          // the speaker stays put as waves come and go
+    _icon.contentTintColor = NSColor.whiteColor;
+    _bar = [[LevelBar alloc] initWithFrame:NSMakeRect(62.5, 30.5, 214, 4)];
+    [content addSubview:_icon];
+    [content addSubview:_bar];
+    NSView *background = [self backgroundWithContent:content];
+    background.frame = NSMakeRect(kBarMargin, kBarMargin, kBarWidth, kBarHeight);
+    NSView *root = [[NSView alloc] initWithFrame:window];
+    [root addSubview:background];
+    _panel.contentView = root;
 }
+
 - (void)showLevel:(float)level muted:(BOOL)muted {
     if (!_panel) [self build];
-    BOOL off = muted || level <= 0;
-    _icon.image = [NSImage imageWithSystemSymbolName:off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
-                            accessibilityDescription:@"Volume"];
+    // Measured against macOS's own bar. The clear style (1) has the closest colours but looks the
+    // same at every slider setting; near the see-through end the regular style (0) is as close
+    // and, like macOS, blurs less.
+    [_glass setValue:glassTint() < 0.25 ? @0 : @1 forKey:@"style"];
+    NSString *symbol = muted || level <= 0 ? @"speaker.slash.fill" : level <= 0.34f ? @"speaker.wave.1.fill"
+                     : level <= 0.67f ? @"speaker.wave.2.fill" : @"speaker.wave.3.fill";
+    NSImageSymbolConfiguration *size = [NSImageSymbolConfiguration configurationWithPointSize:26 weight:NSFontWeightRegular];
+    _icon.image = [[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"Volume"]
+                   imageWithSymbolConfiguration:size];
     _bar.value = muted ? 0 : level;
-    // Lower middle: macOS draws its own volume display at the top and would cover ours.
-    NSRect s = NSScreen.mainScreen.frame;
-    [_panel setFrameOrigin:NSMakePoint(NSMidX(s) - 130, NSMinY(s) + 140)];
+    NSScreen *screen = NSScreen.mainScreen;
+    NSPoint o = barOrigin(screen.frame, screen.visibleFrame, NSMakeSize(kBarWidth, kBarHeight), barPosition());
+    [_panel setFrameOrigin:NSMakePoint(o.x - kBarMargin, o.y - kBarMargin)];
     [_panel orderFrontRegardless];
     [_panel invalidateShadow];
     uint64_t t = ++_token;
@@ -520,6 +586,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     HUD *_hud;
     NSStatusItem *_item;
     NSMenuItem *_status, *_mute, *_permission, *_login;
+    NSMenu *_positions;
     NSSlider *_slider, *_balanceSlider;
     NSTextField *_balanceText;
     NSString *_uid, *_name, *_problem;
@@ -604,6 +671,11 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     saveSetting(@"balances", _uid, _balance);
     [self apply];
 }
+- (void)choosePosition:(NSMenuItem *)item {
+    [NSUserDefaults.standardUserDefaults setInteger:item.tag forKey:kBarPosition];
+    [self refresh];
+    [_hud showLevel:_level muted:_muted];                 // show it there straight away
+}
 - (void)restart:(id)sender { [_engine restart]; }
 
 #pragma mark Volume keys
@@ -675,6 +747,12 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     [m addItem:NSMenuItem.separatorItem];
     _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
     [self add:@"Restart Audio" action:@selector(restart:) to:m];
+    NSMenuItem *position = [self add:@"Volume Bar Position" action:NULL to:m];
+    _positions = [NSMenu new];
+    NSString *names[BarPositions] = { @"Lower Middle", @"Lower Left", @"Lower Right", @"Top Middle", @"Top Left", @"Top Right" };
+    for (NSInteger i = 0; i < BarPositions; i++)
+        [self add:names[i] action:@selector(choosePosition:) to:_positions].tag = i;
+    position.submenu = _positions;
     _login = [self add:@"Open at Login" action:@selector(toggleLogin:) to:m];
     [m addItem:NSMenuItem.separatorItem];
     [self add:@"Quit (display returns to full volume)" action:@selector(quit:) to:m];
@@ -700,6 +778,8 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     _mute.enabled = on;
     _mute.state = _muted ? NSControlStateValueOn : NSControlStateValueOff;
     _permission.hidden = !(on && _suspicious);
+    for (NSMenuItem *i in _positions.itemArray)
+        i.state = i.tag == barPosition() ? NSControlStateValueOn : NSControlStateValueOff;
     _login.state = self.opensAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
     // macOS indents every title when any item is ticked, so move the custom rows to match.
     BOOL ticked = _mute.state == NSControlStateValueOn || _login.state == NSControlStateValueOn;

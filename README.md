@@ -4,9 +4,9 @@ Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume key
 
 When a Mac plays sound through a TV or monitor, macOS often greys out the volume slider and the volume keys stop working. This small menu bar app brings them back by adjusting the sound in software, as Windows and Linux do. It needs macOS 14.2 or later and installs no drivers.
 
-<img src="docs/volume-bar.png" width="333" alt="On-screen HDMI volume bar on a Mac">
+<img src="docs/volume-bar.png" width="343" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="265" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+<img src="docs/menu.png" width="451" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
 
 It helps if:
 
@@ -36,6 +36,7 @@ The volume keys need no permission.
 ## Use
 
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
+- Choose where the on-screen bar appears under **Volume Bar Position** in the menu.
 - Each display remembers its own level. A new display starts at 50%.
 - The Balance slider shifts sound left or right by turning the other side down. It snaps to the centre and is saved for each display. In surround it moves the front, side and back pairs, and leaves the centre and subwoofer alone.
 - The app only acts when the current output is HDMI or DisplayPort and has no volume control of its own. Other outputs, such as a USB DAC, are left alone.
