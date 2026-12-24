@@ -6,6 +6,7 @@
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <os/log.h>
 #include <stdatomic.h>
 #include "hv_dsp.h"
 
@@ -100,6 +101,31 @@ static BOOL hasHardwareVolume(AudioObjectID dev) {
     return NO;
 }
 
+// Is another app sending sound to this device right now?
+static BOOL othersPlaying(AudioObjectID dev, AudioObjectID me) {
+    UInt32 running = 0;
+    readProp(dev, kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal, &running, sizeof running);
+    if (!running) return NO;                              // cheap check first
+    AudioObjectID procs[256], devs[16];
+    UInt32 size = sizeof procs;
+    AudioObjectPropertyAddress list = addr(kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &list, 0, NULL, &size, procs)) return NO;
+    for (UInt32 i = 0; i < size / sizeof procs[0]; i++) {
+        UInt32 output = 0, n = sizeof devs;
+        if (procs[i] == me) continue;
+        readProp(procs[i], kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal, &output, sizeof output);
+        if (!output) continue;
+        AudioObjectPropertyAddress d = addr(kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
+        if (AudioObjectGetPropertyData(procs[i], &d, 0, NULL, &n, devs)) continue;
+        for (UInt32 j = 0; j < n / sizeof devs[0]; j++) if (devs[j] == dev) return YES;
+    }
+    return NO;
+}
+
+static void note(NSString *text) {   // see README, Troubleshooting
+    os_log(OS_LOG_DEFAULT, "HDMI Volume: %{public}@", text);
+}
+
 static BOOL isDisplay(AudioObjectID dev) {
     UInt32 t = 0;
     readProp(dev, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, &t, sizeof t);
@@ -136,18 +162,22 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 @property (nonatomic, copy) float (^gainForDevice)(NSString *uid);
 - (void)begin;
 - (void)restart;
+- (void)willSleep;
+- (void)didWake;
+- (void)displayDidWake;
 - (void)shutdown;
 @end
 
 @implementation Engine {
-    AudioObjectID _device, _tap, _aggregate;
+    AudioObjectID _device, _tap, _aggregate, _me;
     AudioDeviceIOProcID _proc;
     AudioStreamBasicDescription _format;
     AudioObjectPropertyListenerBlock _formatListener;
     dispatch_source_t _timer;
     uint64_t _generation, _lastCallbacks;
     int _failures, _silentTicks;
-    BOOL _heardAudio, _suspicious;
+    BOOL _heardAudio, _suspicious, _asleep;
+    int _asleepTicks, _stalledTicks, _repairs, _wakeTicks;
 }
 
 - (instancetype)init {
@@ -179,6 +209,41 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     dispatch_async(_queue, ^{ self->_failures = 0; [self stop]; [self evaluate]; });
 }
 
+// Let go before sleep: a tap kept across it can come back dead yet still mute every app.
+- (void)willSleep {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(_queue, ^{
+        note(@"going to sleep");
+        self->_asleep = YES;
+        self->_asleepTicks = 0;
+        [self stop];
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+}
+
+- (void)didWake {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), _queue, ^{ [self resume]; });
+}
+
+// Often only the display sleeps. Audio may still be playing, so don't interrupt it: just
+// watch closely, and rebuild if sound has stopped getting through.
+- (void)displayDidWake {
+    dispatch_async(_queue, ^{
+        note(@"display woke");
+        self->_repairs = 0;
+        self->_wakeTicks = 30;
+    });
+}
+
+- (void)resume {
+    note(@"awake, reconnecting");
+    _asleep = NO;
+    _failures = _repairs = 0;
+    [self stop];
+    [self evaluate];
+}
+
 - (void)shutdown {   // waits briefly; process exit releases the tap anyway
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(_queue, ^{ [self stop]; dispatch_semaphore_signal(done); });
@@ -193,8 +258,11 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 }
 
 - (void)evaluate {
+    if (_asleep) return;
     AudioObjectID dev = defaultOutput();
     if (dev == kAudioObjectUnknown || !isDisplay(dev) || hasHardwareVolume(dev)) {
+        if (_proc) note(@"output moved away from the display");
+        _repairs = 0;
         [self stop];
         [self report:nil name:dev ? readString(dev, kAudioObjectPropertyName) : nil problem:nil];
         return;
@@ -207,6 +275,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     [self stop];
     NSString *name = readString(dev, kAudioObjectPropertyName) ?: @"Display";
     NSString *problem = [self start:dev];
+    note(problem ? [NSString stringWithFormat:@"%@: %@", name, problem] : [@"controlling " stringByAppendingString:name]);
     if (problem) {
         [self stop];
         [self report:nil name:name problem:problem];
@@ -214,6 +283,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
         return;
     }
     _failures = 0;
+    _wakeTicks = 30;            // watch closely for a minute: a TV can be slow to settle
     [self report:readString(dev, kAudioDevicePropertyDeviceUID) name:name problem:nil];
 }
 
@@ -233,6 +303,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     AudioObjectPropertyAddress a = addr(kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal);
     OSStatus err = AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof pid, &pid, &size, &me);
     if (err || me == kAudioObjectUnknown) return @"Core Audio isn't ready yet";
+    _me = me;
 
     // Tapping this device only leaves audio going to any other device untouched.
     CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:@[ @(me) ]
@@ -277,7 +348,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     gSmoothing = hv_smoothing(_format.mSampleRate);
     atomic_store(&gPeak, 0);
     _lastCallbacks = atomic_load(&gCallbacks);
-    _silentTicks = 0;
+    _silentTicks = _stalledTicks = 0;
 
     if ((err = AudioDeviceCreateIOProcID(_aggregate, render, NULL, &_proc))) return [self fail:@"create callback" code:err];
     if ((err = AudioDeviceStart(_aggregate, _proc))) return [self fail:@"start audio" code:err];
@@ -313,13 +384,28 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 // Without permission macOS reports success but delivers only zeros, so flag a stream
 // that is running yet has never carried sound. It may be real silence: hint, don't act.
 - (void)checkForSilence {
+    if (_asleep && ++_asleepTicks >= 15) { [self resume]; return; }   // sleep was cancelled
     if (!_proc) return;
     uint64_t calls = atomic_load(&gCallbacks);
     BOOL flowing = calls != _lastCallbacks;
     _lastCallbacks = calls;
     BOOL suspicious = NO;
-    if (atomic_exchange(&gPeak, 0) > 0) { _heardAudio = YES; _silentTicks = 0; }
-    else if (flowing) _silentTicks++;
+    if (_wakeTicks > 0) _wakeTicks--;
+    if (atomic_exchange(&gPeak, 0) > 0) { _heardAudio = YES; _silentTicks = _stalledTicks = _repairs = 0; }
+    else {
+        if (flowing) _silentTicks++;
+        // Another app is playing but nothing reaches us. Just after connecting or waking, a
+        // stream of pure silence counts too; at other times that is normal, so it's left alone.
+        BOOL stuck = (!flowing || (_wakeTicks > 0 && _heardAudio)) && othersPlaying(_device, _me);
+        _stalledTicks = stuck ? _stalledTicks + 1 : 0;
+        if (_stalledTicks >= 3 && _repairs < 4) {
+            _repairs++;
+            note(flowing ? @"only silence is getting through, rebuilding" : @"audio has stalled, rebuilding");
+            [self stop];
+            [self evaluate];
+            return;
+        }
+    }
     suspicious = !_heardAudio && _silentTicks >= 3;
     if (suspicious == _suspicious) return;
     _suspicious = suspicious;
@@ -412,8 +498,9 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     _icon.image = [NSImage imageWithSystemSymbolName:off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
                             accessibilityDescription:@"Volume"];
     _bar.value = muted ? 0 : level;
-    NSRect s = NSScreen.mainScreen.visibleFrame;
-    [_panel setFrameOrigin:NSMakePoint(NSMidX(s) - 130, NSMaxY(s) - 72)];
+    // Lower middle: macOS draws its own volume display at the top and would cover ours.
+    NSRect s = NSScreen.mainScreen.frame;
+    [_panel setFrameOrigin:NSMakePoint(NSMidX(s) - 130, NSMinY(s) + 140)];
     [_panel orderFrontRegardless];
     [_panel invalidateShadow];
     uint64_t t = ++_token;
@@ -457,10 +544,13 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     _engine.onSilence = ^(BOOL s) { [weak silence:s]; };
     [_engine begin];
 
-    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification
-        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [weak restart:nil]; });
-        }];
+    NSNotificationCenter *power = NSWorkspace.sharedWorkspace.notificationCenter;
+    [power addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine willSleep]; }];
+    [power addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine didWake]; }];
+    [power addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine displayDidWake]; }];
 
     [self watchVolumeKeys];
 }

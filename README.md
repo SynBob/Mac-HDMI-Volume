@@ -73,6 +73,12 @@ A larger buffer lets the processor rest more, and a smaller one reduces audio de
     defaults write local.hdmivolume driftCorrection -bool true    # only if you hear regular clicks
     defaults delete local.hdmivolume bufferFrames                 # back to the default
 
+## Troubleshooting
+
+If sound stops, choose **Restart Audio** in the menu. If that doesn't help, quit the app with your speakers turned down. To see what the app did in the last hour:
+
+    log show --last 1h --predicate 'process == "HDMIVolume" AND eventMessage BEGINSWITH "HDMI Volume:"'
+
 ## Remove
 
     bash install.sh uninstall
