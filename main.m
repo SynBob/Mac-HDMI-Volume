@@ -529,6 +529,7 @@ static double glassTint(void) {
     _panel = [[NSPanel alloc] initWithContentRect:window
                                        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                          backing:NSBackingStoreBuffered defer:NO];
+    _panel.releasedWhenClosed = NO;
     _panel.level = NSScreenSaverWindowLevel;
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
@@ -571,7 +572,12 @@ static double glassTint(void) {
     [_panel invalidateShadow];
     uint64_t t = ++_token;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (t == self->_token) [self->_panel orderOut:nil];
+        if (t != self->_token) return;
+        // Start afresh next time: a reused window can stay tied to one desktop (Space), and
+        // then never appear on the others.
+        [self->_panel orderOut:nil];
+        self->_panel = nil;
+        self->_glass = nil;
     });
 }
 @end
