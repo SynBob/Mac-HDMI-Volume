@@ -6,7 +6,7 @@ When a Mac plays sound through a TV or monitor, macOS often greys out the volume
 
 <img src="docs/volume-bar.png" width="343" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="451" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+<img src="docs/menu.png" width="418" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
 
 It helps if:
 
@@ -36,6 +36,7 @@ The volume keys need no permission.
 ## Use
 
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
+- **Hide macOS Volume Bar** stops macOS showing its own bar as well. It only applies while the app is controlling a display; other outputs work as usual.
 - Choose where the on-screen bar appears under **Volume Bar Position** in the menu.
 - Each display remembers its own level. A new display starts at 50%.
 - The Balance slider shifts sound left or right by turning the other side down. It snaps to the centre and is saved for each display. In surround it moves the front, side and back pairs, and leaves the centre and subwoofer alone.
@@ -59,7 +60,7 @@ macOS offers no volume control for these outputs. The app uses a Core Audio proc
 
 ## Limits
 
-- The app sees the volume keys but can't hide them from macOS, so macOS may also show its own "unavailable" volume symbol.
+- If another app, such as BetterDisplay, has already remapped the volume keys, this app leaves them alone and macOS may show its own volume bar too.
 - Encoded surround (Dolby/DTS passthrough) can't be scaled.
 - Run only one app of this type at a time; two taps on one display can block each other.
 - Rebuilding changes the app's signature, so macOS asks for the permission again.
@@ -79,6 +80,8 @@ A larger buffer lets the processor rest more, and a smaller one reduces audio de
 If sound stops, choose **Restart Audio** in the menu. If that doesn't help, quit the app with your speakers turned down. To see what the app did in the last hour:
 
     log show --last 1h --predicate 'process == "HDMIVolume" AND eventMessage BEGINSWITH "HDMI Volume:"'
+
+To hide the macOS volume bar, the app temporarily remaps the volume keys to F18, F19 and F20, and undoes it when you quit or switch output. If the app crashes and the keys stop working, reopen it, or restart the Mac.
 
 ## Remove
 

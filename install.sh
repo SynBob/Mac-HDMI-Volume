@@ -87,7 +87,7 @@ PLIST
 
 echo "Building…"
 xcrun clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.2 main.m \
-  -framework Cocoa -framework CoreAudio -framework ServiceManagement \
+  -framework Cocoa -framework Carbon -framework CoreAudio -framework ServiceManagement \
   -o "$NEW/Contents/MacOS/HDMIVolume"
 chmod -R a+rX "$NEW"
 codesign --force --sign - --identifier "$ID" "$NEW" 2>/dev/null
