@@ -4,6 +4,8 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
 #import <CoreAudio/CoreAudio.h>
+#import <IOKit/hidsystem/IOHIDEventSystemClient.h>
+#import <IOKit/hidsystem/IOHIDServiceClient.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <ServiceManagement/ServiceManagement.h>
@@ -419,14 +421,17 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 // macOS draws its own volume bar whenever it sees a volume key. While we control a display, the
 // keys are remapped to F18-F20 and picked up as ordinary shortcuts, so macOS never sees them.
 // Neither step needs a permission. If any of it fails, the passive monitor in App still works.
-static BOOL gKeysOurs = NO;    // main thread: YES while macOS isn't showing its own bar
+// Both are for the main thread only.
+static BOOL gKeysOurs = NO;    // YES while macOS isn't showing its own bar
+static BOOL gKeysBusy = NO;    // YES while another app has remapped the volume keys
 
 static const uint64_t kKeyFrom[3] = { 0xC000000E9, 0xC000000EA, 0xC000000E2 };   // up, down, mute
 static const uint64_t kKeyTo[3]   = { 0x70000006D, 0x70000006E, 0x70000006F };   // F18, F19, F20
 
 @interface VolumeKeys : NSObject
 @property (nonatomic, copy) void (^onKey)(int key, BOOL repeat, BOOL fine);      // key: 0 up, 1 down, 7 mute
-- (void)setActive:(BOOL)active;
+@property (nonatomic, copy) void (^onStatus)(void);                              // gKeysOurs or gKeysBusy changed
+- (void)setActive:(BOOL)active;                                                  // safe to repeat: also retries
 - (void)releaseAndWait;
 @end
 
@@ -436,6 +441,7 @@ static const uint64_t kKeyTo[3]   = { 0x70000006D, 0x70000006E, 0x70000006F };  
     EventHandlerRef _handler;
     NSTimer *_repeat;
     uint64_t _generation;
+    NSString *_outcome;      // _queue only: the last thing logged
 }
 
 static OSStatus onHotKey(EventHandlerCallRef next, EventRef event, void *ctx) {
@@ -495,103 +501,63 @@ static OSStatus onHotKey(EventHandlerCallRef next, EventRef event, void *ctx) {
     for (int i = 0; i < 9; i++) if (_hotKeys[i]) { UnregisterEventHotKey(_hotKeys[i]); _hotKeys[i] = NULL; }
 }
 
-static NSData *hidutil(NSArray *arguments) {
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hidutil"];
-    task.arguments = [@[ @"property" ] arrayByAddingObjectsFromArray:arguments];
-    NSPipe *output = [NSPipe pipe];
-    task.standardOutput = output;
-    task.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![task launchAndReturnError:NULL]) return nil;
-    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
-    return task.terminationStatus == 0 ? data : nil;
-}
+static NSString *const kSrc = @"HIDKeyboardModifierMappingSrc", *const kDst = @"HIDKeyboardModifierMappingDst";
 
-// hidutil lists every input device on its own row: "<id>  UserKeyMapping  <list or (null)>".
-// Older versions print a single list. Returns one array of {from, to} pairs per device that can
-// be remapped, or nil if the output isn't understood.
-static NSArray<NSArray *> *currentMappings(void) {
-    NSData *data = hidutil(@[ @"--get", @"UserKeyMapping" ]);
-    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-    if (!text) return nil;
-    NSRegularExpression *row = [NSRegularExpression regularExpressionWithPattern:@"^[0-9a-fA-F]+[ \\t]+UserKeyMapping[ \\t]+"
-                                options:NSRegularExpressionAnchorsMatchLines error:NULL];
-    NSArray<NSTextCheckingResult *> *rows = [row matchesInString:text options:0 range:NSMakeRange(0, text.length)];
-    NSMutableArray<NSString *> *values = [NSMutableArray new];
-    for (NSUInteger i = 0; i < rows.count; i++) {
-        NSUInteger start = NSMaxRange(rows[i].range), end = i + 1 < rows.count ? rows[i + 1].range.location : text.length;
-        [values addObject:[text substringWithRange:NSMakeRange(start, end - start)]];
-    }
-    if (!rows.count) [values addObject:text];
-    NSMutableArray *devices = [NSMutableArray new];
-    for (NSString *value in values) {
-        if (rows.count && [value hasPrefix:@"(null)"]) continue;        // can't be remapped
-        id list = [NSPropertyListSerialization propertyListWithData:[value dataUsingEncoding:NSUTF8StringEncoding]
-                                                            options:0 format:NULL error:NULL];
-        if (![list isKindOfClass:NSArray.class]) return nil;            // never overwrite what we can't read
-        NSMutableArray *pairs = [NSMutableArray new];
-        for (id m in list) if ([m isKindOfClass:NSDictionary.class])
-            [pairs addObject:@[ @([m[@"HIDKeyboardModifierMappingSrc"] longLongValue]), @([m[@"HIDKeyboardModifierMappingDst"] longLongValue]) ]];
-        [devices addObject:pairs];
-    }
-    return devices.count ? devices : nil;
-}
+typedef struct { int ours, busy; } KeyResult;    // number of keyboards
 
-static BOOL isOurs(NSArray *pair) {
-    for (int i = 0; i < 3; i++)
-        if ([pair isEqual:@[ @((long long)kKeyFrom[i]), @((long long)kKeyTo[i]) ]]) return YES;
-    return NO;
-}
-
-// Adds or removes our three entries. Runs on _queue. Returns YES if the volume keys are ours
-// afterwards. The change applies to every device at once, so mappings made by anyone else are
-// carried over only when all devices share them; otherwise everything is left alone.
-static BOOL mapKeys(BOOL on) {
-    NSArray<NSArray *> *devices = currentMappings();
-    if (!devices) { note(@"couldn't read the key mapping, leaving the volume keys alone"); return NO; }
-    NSArray *others = nil;
-    BOOL same = YES, change = NO, any = NO;
-    for (NSArray *pairs in devices) {
-        NSMutableArray *rest = [NSMutableArray new];
+// Adds or removes our three entries on each keyboard separately, using the interface described in
+// Apple's Technical Note TN2450. Other entries, such as another app's brightness keys, stay as
+// they are, and a keyboard whose volume keys someone else has remapped isn't touched.
+static KeyResult mapKeys(BOOL on) {
+    KeyResult result = { 0, 0 };
+    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault);
+    if (!client) return result;
+    CFStringRef property = (__bridge CFStringRef)@"UserKeyMapping";
+    NSArray *services = CFBridgingRelease(IOHIDEventSystemClientCopyServices(client));
+    for (id item in services) {
+        IOHIDServiceClientRef service = (__bridge IOHIDServiceClientRef)item;
+        if (!IOHIDServiceClientConformsTo(service, 0x01, 0x06) &&          // keyboard
+            !IOHIDServiceClientConformsTo(service, 0x0C, 0x01)) continue;  // media keys
+        id current = CFBridgingRelease(IOHIDServiceClientCopyProperty(service, property));
+        if (current && ![current isKindOfClass:NSArray.class]) continue;   // never overwrite what we can't read
+        NSMutableArray *wanted = [NSMutableArray new];
         int ours = 0;
-        for (NSArray *pair in pairs) { if (isOurs(pair)) ours++; else [rest addObject:pair]; }
-        if (others && ![others isEqual:rest]) same = NO;
-        others = rest;
-        any |= ours > 0;
-        change |= on ? ours != 3 : ours != 0;
-    }
-    if (!change) return on;
-    if (on) for (NSArray *pair in others) for (int i = 0; i < 3; i++)
-        if ([pair[0] longLongValue] == (long long)kKeyFrom[i]) same = NO;
-    if (!same && !(any && !on)) { note(@"another app has remapped some keys, leaving the volume keys alone"); return NO; }
-
-    NSMutableArray *wanted = [NSMutableArray new];
-    if (same) for (NSArray *pair in others)
-        [wanted addObject:@{ @"HIDKeyboardModifierMappingSrc": pair[0], @"HIDKeyboardModifierMappingDst": pair[1] }];
-    if (on) for (int i = 0; i < 3; i++)
-        [wanted addObject:@{ @"HIDKeyboardModifierMappingSrc": @(kKeyFrom[i]), @"HIDKeyboardModifierMappingDst": @(kKeyTo[i]) }];
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{ @"UserKeyMapping": wanted } options:0 error:NULL];
-    BOOL ok = hidutil(@[ @"--set", [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ]) != nil;
-    if (ok && on) {                                          // believe it only once it reads back
-        ok = NO;
-        for (NSArray *pairs in currentMappings()) {
-            int ours = 0;
-            for (NSArray *pair in pairs) ours += isOurs(pair);
-            if (ours == 3) { ok = YES; break; }
+        BOOL taken = NO;
+        for (NSDictionary *entry in (NSArray *)current) {
+            uint64_t from = [entry[kSrc] unsignedLongLongValue], to = [entry[kDst] unsignedLongLongValue];
+            BOOL mine = NO;
+            for (int i = 0; i < 3; i++) if (from == kKeyFrom[i]) { if (to == kKeyTo[i]) mine = YES; else taken = YES; }
+            if (mine) ours++; else [wanted addObject:entry];
         }
+        if (taken) result.busy++;
+        BOOL want = on && !taken;
+        if (want) for (int i = 0; i < 3; i++) [wanted addObject:@{ kSrc: @(kKeyFrom[i]), kDst: @(kKeyTo[i]) }];
+        if (ours != (want ? 3 : 0) &&
+            !IOHIDServiceClientSetProperty(service, property, (__bridge CFArrayRef)wanted)) continue;
+        if (want) result.ours++;
     }
-    note(!ok ? @"macOS didn't accept the volume key change" : on ? @"volume keys taken over" : @"volume keys given back");
-    return on && ok;
+    CFRelease(client);
+    return result;
 }
 
 - (void)setActive:(BOOL)active {
     uint64_t g = ++_generation;
     BOOL on = active && [self registerHotKeys];              // ready to catch the keys before moving them
-    if (!on) { [self unregisterHotKeys]; gKeysOurs = NO; }
+    if (!on) [self unregisterHotKeys];
     dispatch_async(_queue, ^{
-        BOOL ours = mapKeys(on);
-        dispatch_async(dispatch_get_main_queue(), ^{ if (g == self->_generation) gKeysOurs = ours; });
+        KeyResult k = mapKeys(on);
+        NSString *outcome = !on ? @"volume keys are with macOS" : k.busy ? @"another app has remapped the volume keys"
+                          : k.ours ? @"volume keys taken over" : @"macOS didn't accept the volume key change";
+        if (![outcome isEqualToString:self->_outcome]) note(outcome);
+        self->_outcome = outcome;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g != self->_generation) return;
+            BOOL ours = on && k.ours && !k.busy, busy = on && k.busy;
+            if (ours == gKeysOurs && busy == gKeysBusy) return;
+            gKeysOurs = ours;
+            gKeysBusy = busy;
+            if (self.onStatus) self.onStatus();
+        });
     });
 }
 
@@ -783,7 +749,7 @@ static double glassTint(void) {
     dispatch_source_t _terminate;
     BOOL _sessionInactive;
     NSStatusItem *_item;
-    NSMenuItem *_status, *_mute, *_permission, *_hideMac, *_login;
+    NSMenuItem *_status, *_mute, *_permission, *_keysBusy, *_hideMac, *_login;
     NSMenu *_positions;
     NSSlider *_slider, *_balanceSlider;
     NSTextField *_balanceText;
@@ -820,7 +786,13 @@ static double glassTint(void) {
     [self watchVolumeKeys];
     _volumeKeys = [VolumeKeys new];
     _volumeKeys.onKey = ^(int key, BOOL repeat, BOOL fine) { [weak handleKey:key repeat:repeat fine:fine]; };
+    _volumeKeys.onStatus = ^{ [weak refresh]; };
     [self updateKeys];                                        // also clears up after a crash
+    // If the app that had the volume keys quits, take them back.
+    [power addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
+                   usingBlock:^(NSNotification *n) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [weak updateKeys]; });
+    }];
     // Remapped keys affect every account, so give them back while another user is on screen.
     [power addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
                    usingBlock:^(NSNotification *n) { App *a = weak; if (a) { a->_sessionInactive = YES; [a updateKeys]; } }];
@@ -916,8 +888,10 @@ static double glassTint(void) {
         if (e.subtype != 8) return;                       // 8 = media/volume keys
         if (((e.data1 >> 8) & 0xff) != 0x0a) return;      // key-down only
         NSEventModifierFlags fine = NSEventModifierFlagShift | NSEventModifierFlagOption;
-        [weak handleKey:(int)((e.data1 >> 16) & 0xffff)   // 0 up, 1 down, 7 mute
-                 repeat:e.data1 & 1 fine:(e.modifierFlags & fine) == fine];
+        int key = (int)((e.data1 >> 16) & 0xffff);        // 0 up, 1 down, 7 mute
+        [weak handleKey:key repeat:e.data1 & 1 fine:(e.modifierFlags & fine) == fine];
+        // macOS saw a volume key, so this keyboard isn't ours, perhaps because it reconnected.
+        if ((key == 0 || key == 1 || key == 7) && !(e.data1 & 1)) [weak updateKeys];
     };
     _globalKeys = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskSystemDefined handler:seen];
     _localKeys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined
@@ -974,6 +948,8 @@ static double glassTint(void) {
     [m addItem:balanceRow];
     [m addItem:NSMenuItem.separatorItem];
     _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
+    _keysBusy = [self add:@"Another app is using the volume keys" action:NULL to:m];
+    _keysBusy.enabled = NO;
     [self add:@"Restart Audio" action:@selector(restart:) to:m];
     NSMenuItem *position = [self add:@"Volume Bar Position" action:NULL to:m];
     _positions = [NSMenu new];
@@ -989,7 +965,7 @@ static double glassTint(void) {
     [self refresh];
 }
 
-- (void)menuWillOpen:(NSMenu *)menu { [self refresh]; }
+- (void)menuWillOpen:(NSMenu *)menu { [self refresh]; [self updateKeys]; }
 
 - (void)refresh {
     BOOL on = _uid != nil, off = _muted || _level <= 0;
@@ -1007,6 +983,7 @@ static double glassTint(void) {
     _mute.enabled = on;
     _mute.state = _muted ? NSControlStateValueOn : NSControlStateValueOff;
     _permission.hidden = !(on && _suspicious);
+    _keysBusy.hidden = !(on && gKeysBusy);
     for (NSMenuItem *i in _positions.itemArray)
         i.state = i.tag == barPosition() ? NSControlStateValueOn : NSControlStateValueOff;
     _hideMac.state = [NSUserDefaults.standardUserDefaults boolForKey:@"showMacBar"] ? NSControlStateValueOff : NSControlStateValueOn;

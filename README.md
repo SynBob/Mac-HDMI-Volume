@@ -60,7 +60,7 @@ macOS offers no volume control for these outputs. The app uses a Core Audio proc
 
 ## Limits
 
-- If another app, such as BetterDisplay, has already remapped the volume keys, this app leaves them alone and macOS may show its own volume bar too.
+- Only one app can have the volume keys. If another app, such as BetterDisplay, is using them, the menu says so, and this app takes them back once they are free. In BetterDisplay, turn off **Listen to native audio keys** and remove **Software Audio** for the same display.
 - Encoded surround (Dolby/DTS passthrough) can't be scaled.
 - Run only one app of this type at a time; two taps on one display can block each other.
 - Rebuilding changes the app's signature, so macOS asks for the permission again.
