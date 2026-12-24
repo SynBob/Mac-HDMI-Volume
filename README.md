@@ -6,7 +6,7 @@ When a Mac plays sound through a TV or monitor, macOS often greys out the volume
 
 <img src="docs/volume-bar.png" width="333" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="305" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+<img src="docs/menu.png" width="265" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
 
 It helps if:
 
@@ -37,6 +37,7 @@ The volume keys need no permission.
 
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
 - Each display remembers its own level. A new display starts at 50%.
+- The Balance slider shifts sound left or right by turning the other side down. It snaps to the centre and is saved for each display. In surround it moves the front, side and back pairs, and leaves the centre and subwoofer alone.
 - The app only acts when the current output is HDMI or DisplayPort and has no volume control of its own. Other outputs, such as a USB DAC, are left alone.
 - Quitting returns the display to full volume, so turn the TV or monitor down first.
 

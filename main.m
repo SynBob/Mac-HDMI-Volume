@@ -11,9 +11,9 @@
 
 #pragma mark - Audio thread
 
-static _Atomic float gTarget = 0, gPeak = 0;
+static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0;
 static _Atomic uint64_t gCallbacks = 0;
-static float gGain = 0, gSmoothing = 0.004f;   // written by the engine only while IO is stopped
+static float gGain[HV_SIDES], gSmoothing = 0.004f;   // written by the engine only while IO is stopped
 
 static uint32_t channelsOf(const AudioBufferList *list, HVChannel *ch, BOOL clear) {
     uint32_t n = 0;
@@ -36,12 +36,33 @@ static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const Audio
                        const AudioTimeStamp *outTime, void *ctx) {
     HVChannel in[HV_MAX_CH], out[HV_MAX_CH];
     uint32_t nIn = channelsOf(input, in, NO), nOut = channelsOf(output, out, YES);
-    float peak = hv_process(in, nIn, out, nOut, &gGain,
-                            atomic_load_explicit(&gTarget, memory_order_relaxed), gSmoothing);
+    float target[HV_SIDES];
+    hv_targets(atomic_load_explicit(&gTarget, memory_order_relaxed),
+               atomic_load_explicit(&gBalance, memory_order_relaxed), target);
+    float peak = hv_process(in, nIn, out, nOut, gGain, target, gSmoothing);
     if (peak > atomic_load_explicit(&gPeak, memory_order_relaxed))
         atomic_store_explicit(&gPeak, peak, memory_order_relaxed);
     atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
     return noErr;
+}
+
+#pragma mark - Saved settings, per display
+
+static float savedLevel(NSString *uid) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"levels"][uid];
+    return n ? fminf(1, fmaxf(0, n.floatValue)) : 0.5f;   // new displays start at 50%
+}
+
+static float savedBalance(NSString *uid) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"balances"][uid];
+    return n ? fminf(1, fmaxf(-1, n.floatValue)) : 0;
+}
+
+static void saveSetting(NSString *key, NSString *uid, float value) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [([d dictionaryForKey:key] ?: @{}) mutableCopy];
+    all[uid] = @(value);
+    [d setObject:all forKey:key];
 }
 
 #pragma mark - Core Audio helpers
@@ -249,8 +270,10 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     useLargeBuffers(_aggregate, _format.mSampleRate);
 
     float gain = self.gainForDevice(uid);
+    float balance = savedBalance(uid);
     atomic_store(&gTarget, gain);
-    gGain = gain;
+    atomic_store(&gBalance, balance);
+    hv_targets(gain, balance, gGain);
     gSmoothing = hv_smoothing(_format.mSampleRate);
     atomic_store(&gPeak, 0);
     _lastCallbacks = atomic_load(&gCallbacks);
@@ -329,6 +352,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 
 // macOS greys a slider's fill inside a menu, so draw the bar here. The knob stays standard.
 @interface AccentSliderCell : NSSliderCell
+@property (nonatomic) BOOL fromCentre;   // for balance: fill outwards from the middle
 @end
 
 @implementation AccentSliderCell
@@ -340,7 +364,9 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if (!self.enabled) return;
     [NSGraphicsContext saveGraphicsState];
     [track addClip];
-    r.size.width = fmax(0, NSMidX([self knobRectFlipped:flipped]) - r.origin.x);
+    CGFloat knob = NSMidX([self knobRectFlipped:flipped]), from = _fromCentre ? NSMidX(r) : r.origin.x;
+    r.origin.x = fmin(from, knob);
+    r.size.width = fabs(knob - from);
     [NSColor.controlAccentColor setFill];
     NSRectFill(r);
     [NSGraphicsContext restoreGraphicsState];
@@ -399,11 +425,6 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 
 #pragma mark - App (main thread)
 
-static float savedLevel(NSString *uid) {
-    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"levels"][uid];
-    return n ? fminf(1, fmaxf(0, n.floatValue)) : 0.5f;   // new displays start at 50%
-}
-
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @end
 
@@ -412,10 +433,11 @@ static float savedLevel(NSString *uid) {
     HUD *_hud;
     NSStatusItem *_item;
     NSMenuItem *_status, *_mute, *_permission, *_login;
-    NSSlider *_slider;
+    NSSlider *_slider, *_balanceSlider;
+    NSTextField *_balanceText;
     NSString *_uid, *_name, *_problem;
     _Atomic BOOL _muted;
-    float _level;
+    float _level, _balance;
     BOOL _suspicious;
     id _globalKeys, _localKeys;
 }
@@ -449,7 +471,7 @@ static float savedLevel(NSString *uid) {
 
 - (void)device:(NSString *)uid name:(NSString *)name problem:(NSString *)problem {
     _uid = uid; _name = name; _problem = problem;
-    if (uid) _level = savedLevel(uid);
+    if (uid) { _level = savedLevel(uid); _balance = savedBalance(uid); }
     [self apply];
 }
 
@@ -458,7 +480,10 @@ static float savedLevel(NSString *uid) {
 }
 
 - (void)apply {
-    if (_uid) atomic_store(&gTarget, _muted ? 0 : hv_gain(_level));
+    if (_uid) {
+        atomic_store(&gTarget, _muted ? 0 : hv_gain(_level));
+        atomic_store(&gBalance, _balance);
+    }
     [self refresh];
 }
 
@@ -466,10 +491,7 @@ static float savedLevel(NSString *uid) {
     if (!_uid) return;
     _level = fminf(1, fmaxf(0, level));
     _muted = NO;
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    NSMutableDictionary *all = [([d dictionaryForKey:@"levels"] ?: @{}) mutableCopy];
-    all[_uid] = @(_level);
-    [d setObject:all forKey:@"levels"];
+    saveSetting(@"levels", _uid, _level);
     [self apply];
 }
 
@@ -485,6 +507,13 @@ static float savedLevel(NSString *uid) {
 
 - (void)toggleMute:(id)sender { _muted = !_muted; [self apply]; }
 - (void)slide:(NSSlider *)s { [self setLevel:s.floatValue]; }
+- (void)slideBalance:(NSSlider *)s {
+    if (!_uid) return;
+    float b = fminf(1, fmaxf(-1, s.floatValue));
+    _balance = fabsf(b) < 0.05f ? 0 : b;                  // snap to the middle
+    saveSetting(@"balances", _uid, _balance);
+    [self apply];
+}
 - (void)restart:(id)sender { [_engine restart]; }
 
 #pragma mark Volume keys
@@ -514,6 +543,19 @@ static float savedLevel(NSString *uid) {
     return i;
 }
 
+- (NSSlider *)sliderFrom:(double)min action:(SEL)action centred:(BOOL)centred {
+    NSSlider *s = [[NSSlider alloc] initWithFrame:NSMakeRect(16, 4, 208, 22)];
+    AccentSliderCell *cell = [AccentSliderCell new];
+    cell.fromCentre = centred;
+    s.cell = cell;                             // set first: a new cell resets the rest
+    s.minValue = min;
+    s.maxValue = 1;
+    s.target = self;
+    s.action = action;
+    s.continuous = YES;
+    return s;
+}
+
 - (void)buildMenu {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSMenu *m = [NSMenu new];
@@ -523,19 +565,23 @@ static float savedLevel(NSString *uid) {
     _status.enabled = NO;
 
     NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 30)];
-    _slider = [[NSSlider alloc] initWithFrame:NSMakeRect(16, 4, 208, 22)];
-    _slider.cell = [AccentSliderCell new];     // set first: a new cell resets the rest
-    _slider.minValue = 0;
-    _slider.maxValue = 1;
-    _slider.target = self;
-    _slider.action = @selector(slide:);
-    _slider.continuous = YES;
+    _slider = [self sliderFrom:0 action:@selector(slide:) centred:NO];
     [box addSubview:_slider];
     NSMenuItem *row = [NSMenuItem new];
     row.view = box;
     [m addItem:row];
 
     _mute = [self add:@"Mute" action:@selector(toggleMute:) to:m];
+
+    NSView *balanceBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 50)];
+    _balanceText = [NSTextField labelWithString:@"Balance"];
+    _balanceText.font = [NSFont menuFontOfSize:0];
+    _balanceSlider = [self sliderFrom:-1 action:@selector(slideBalance:) centred:YES];
+    [balanceBox addSubview:_balanceText];
+    [balanceBox addSubview:_balanceSlider];
+    NSMenuItem *balanceRow = [NSMenuItem new];
+    balanceRow.view = balanceBox;
+    [m addItem:balanceRow];
     [m addItem:NSMenuItem.separatorItem];
     _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
     [self add:@"Restart Audio" action:@selector(restart:) to:m];
@@ -556,10 +602,21 @@ static float savedLevel(NSString *uid) {
     else _status.title = [NSString stringWithFormat:@"Not needed for %@", _name ?: @"this output"];
     _slider.enabled = on;
     _slider.floatValue = _level;
+    _balanceSlider.enabled = on;
+    _balanceSlider.floatValue = _balance;
+    _balanceText.stringValue = _balance == 0 ? @"Balance: Centre" :
+        [NSString stringWithFormat:@"Balance: %d%% %@", (int)lroundf(fabsf(_balance) * 100), _balance < 0 ? @"left" : @"right"];
+    _balanceText.textColor = on ? NSColor.labelColor : NSColor.disabledControlTextColor;
     _mute.enabled = on;
     _mute.state = _muted ? NSControlStateValueOn : NSControlStateValueOff;
     _permission.hidden = !(on && _suspicious);
     _login.state = self.opensAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
+    // macOS indents every title when any item is ticked, so move the custom rows to match.
+    BOOL ticked = _mute.state == NSControlStateValueOn || _login.state == NSControlStateValueOn;
+    CGFloat x = ticked ? 30 : 16;
+    _slider.frame = NSMakeRect(x, 4, 224 - x, 22);
+    _balanceSlider.frame = _slider.frame;
+    _balanceText.frame = NSMakeRect(x - 2, 28, 226 - x, 18);   // labels pad their text by 2 points
     _item.button.image = [NSImage imageWithSystemSymbolName:on && off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
                                   accessibilityDescription:@"HDMI Volume"];
     _item.button.appearsDisabled = !on;
