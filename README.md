@@ -1,12 +1,12 @@
 # HDMI Volume for Mac
 
-Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys, a menu bar slider and mute.
+Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, and a night mode that cuts bass.
 
 When a Mac plays sound through a TV or monitor, macOS often greys out the volume slider and the volume keys stop working. This small menu bar app brings them back by adjusting the sound in software, as Windows and Linux do. It needs macOS 14.2 or later and installs no drivers.
 
 <img src="docs/volume-bar.png" width="343" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="418" alt="HDMI Volume menu bar slider controlling a Samsung TV's volume from a Mac">
+<img src="docs/menu.png" width="500" alt="HDMI Volume menu on a Mac, with volume, balance and Night Mode sliders for a Samsung TV">
 
 It helps if:
 
@@ -35,7 +35,9 @@ The volume keys need no permission.
 
 ## Use
 
+- **Click** the menu bar icon for the full menu, or **right-click** for just the volume and Night Mode. **Option-click** switches Night Mode on or off with the cutoff you last chose.
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
+- **Night Mode** cuts bass, the part that travels through walls. Turn it on to show a slider for the cutoff, from 40 to 300 Hz. It starts at 120 Hz. While it's on, the menu bar icon shows a small moon. Well above the cutoff, the sound is unchanged.
 - **Hide macOS Volume Bar** stops macOS showing its own bar as well. It only applies while the app is controlling a display; other outputs work as usual.
 - Choose where the on-screen bar appears under **Volume Bar Position** in the menu.
 - Each display remembers its own level. A new display starts at 50%.
@@ -50,6 +52,12 @@ HDMI and DisplayPort outputs usually don't report a volume control to macOS, so 
 
 **Does it change the TV's own volume?**
 No. It lowers the sound before it leaves the Mac, so it works even if the TV ignores volume commands. The TV remote still works separately.
+
+**Does it lower the sound quality?**
+Not audibly. It doesn't resample or compress. At 100%, with the balance centred and Night Mode off, the samples aren't changed. Turning down in software uses up some bit depth, so choose a 24-bit format for the display in Audio MIDI Setup if there is one.
+
+**Can it cut the bass at night?**
+Yes. Option-click the menu bar icon to switch Night Mode on, and again to switch it off. It lowers bass only; it doesn't even out loud and quiet scenes.
 
 **Does it work with a USB DAC?**
 It leaves USB audio devices alone. A DAC connected through the TV is controlled, because the Mac sees the TV as the output.

@@ -15,8 +15,9 @@
 
 #pragma mark - Audio thread
 
-static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0;
+static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0, gNightOn = 0, gCutoff = 120;
 static _Atomic uint64_t gCallbacks = 0;
+static HVNight gNight;
 static float gGain[HV_SIDES], gSmoothing = 0.004f;   // written by the engine only while IO is stopped
 
 static uint32_t channelsOf(const AudioBufferList *list, HVChannel *ch, BOOL clear) {
@@ -43,7 +44,9 @@ static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     float target[HV_SIDES];
     hv_targets(atomic_load_explicit(&gTarget, memory_order_relaxed),
                atomic_load_explicit(&gBalance, memory_order_relaxed), target);
-    float peak = hv_process(in, nIn, out, nOut, gGain, target, gSmoothing);
+    float peak = hv_process_night(in, nIn, out, nOut, gGain, target, gSmoothing, &gNight,
+                                  atomic_load_explicit(&gNightOn, memory_order_relaxed),
+                                  atomic_load_explicit(&gCutoff, memory_order_relaxed));
     if (peak > atomic_load_explicit(&gPeak, memory_order_relaxed))
         atomic_store_explicit(&gPeak, peak, memory_order_relaxed);
     atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
@@ -60,6 +63,15 @@ static float savedLevel(NSString *uid) {
 static float savedBalance(NSString *uid) {
     NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"balances"][uid];
     return n ? fminf(1, fmaxf(-1, n.floatValue)) : 0;
+}
+
+static float nightMode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"nightMode"] ? 1 : 0; }
+
+static const double kCutoffLow = 40, kCutoffHigh = 300;      // Hz
+
+static double nightCutoff(void) {
+    double hz = [NSUserDefaults.standardUserDefaults doubleForKey:@"nightCutoff"];
+    return hz > 0 ? fmin(kCutoffHigh, fmax(kCutoffLow, hz)) : 120;
 }
 
 static void saveSetting(NSString *key, NSString *uid, float value) {
@@ -349,6 +361,9 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     atomic_store(&gBalance, balance);
     hv_targets(gain, balance, gGain);
     gSmoothing = hv_smoothing(_format.mSampleRate);
+    atomic_store(&gNightOn, nightMode());
+    atomic_store(&gCutoff, (float)nightCutoff());
+    hv_night_setup(&gNight, _format.mSampleRate, nightCutoff(), nightMode());
     atomic_store(&gPeak, 0);
     _lastCallbacks = atomic_load(&gCallbacks);
     _silentTicks = _stalledTicks = 0;
@@ -737,6 +752,111 @@ static double glassTint(void) {
 }
 @end
 
+#pragma mark - Menu rows
+
+// An ordinary menu item closes the menu when chosen. This looks like one but leaves the menu open,
+// so several settings can be changed in one go. The tick is on the right: macOS doesn't make
+// room on the left for ticks it didn't draw.
+@interface MenuRow : NSView
+@property (nonatomic) BOOL on, enabled;
+@property (nonatomic) NSInteger number;
+@property (nonatomic, copy) NSString *title;
+- (instancetype)initWithTitle:(NSString *)title target:(id)target action:(SEL)action;
+@end
+
+@implementation MenuRow { __weak id _target; SEL _action; BOOL _hovered; NSImageView *_tick; }
+
+- (instancetype)initWithTitle:(NSString *)title target:(id)target action:(SEL)action {
+    CGFloat width = ceil([title sizeWithAttributes:@{ NSFontAttributeName: [NSFont menuFontOfSize:0] }].width) + 60;
+    if ((self = [super initWithFrame:NSMakeRect(0, 0, fmax(150, width), 24)])) {
+        _title = [title copy];
+        _target = target;
+        _action = action;
+        _enabled = YES;
+        self.autoresizingMask = NSViewWidthSizable;
+        _tick = [[NSImageView alloc] initWithFrame:NSMakeRect(self.bounds.size.width - 32, 4, 16, 16)];
+        _tick.image = [NSImage imageWithSystemSymbolName:@"checkmark" accessibilityDescription:nil];
+        _tick.autoresizingMask = NSViewMinXMargin;
+        _tick.hidden = YES;
+        [self addSubview:_tick];
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
+    }
+    return self;
+}
+
+- (void)setTitle:(NSString *)title { _title = [title copy]; self.needsDisplay = YES; }
+- (void)setOn:(BOOL)on { _on = on; _tick.hidden = !on; }
+- (void)setEnabled:(BOOL)enabled { _enabled = enabled; self.needsDisplay = YES; }
+- (void)setHovered:(BOOL)hovered { _hovered = hovered; self.needsDisplay = YES; }
+- (void)mouseEntered:(NSEvent *)e { [self setHovered:YES]; }
+- (void)mouseExited:(NSEvent *)e { [self setHovered:NO]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self setHovered:NO]; }   // the menu opened or closed
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+
+- (void)choose { if (_enabled) [NSApp sendAction:_action to:_target from:self]; }
+- (void)mouseUp:(NSEvent *)e {
+    if (NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds)) [self choose];
+}
+
+- (void)drawRect:(NSRect)dirty {
+    BOOL lit = _hovered && _enabled;
+    if (lit) {
+        [NSColor.controlAccentColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 5, 0) xRadius:7 yRadius:7] fill];
+    }
+    NSColor *color = lit ? NSColor.selectedMenuItemTextColor : _enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _tick.contentTintColor = color;
+    NSDictionary *style = @{ NSFontAttributeName: [NSFont menuFontOfSize:0], NSForegroundColorAttributeName: color };
+    [_title drawAtPoint:NSMakePoint(16, (self.bounds.size.height - [_title sizeWithAttributes:style].height) / 2) withAttributes:style];
+}
+
+// VoiceOver: a tick box it can read and press.
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityCheckBoxRole; }
+- (NSString *)accessibilityLabel { return _title; }
+- (id)accessibilityValue { return @(_on); }
+- (BOOL)isAccessibilityEnabled { return _enabled; }
+- (BOOL)accessibilityPerformPress { [self choose]; return _enabled; }
+@end
+
+// Lies over a slider and does the dragging. In a menu, the slider's own dragging can't pick the knob
+// up again once it reaches either end. The slider still draws itself and answers VoiceOver.
+@interface SliderGrip : NSView
+- (instancetype)initWithSlider:(NSSlider *)slider;
+@end
+
+@implementation SliderGrip { __weak NSSlider *_slider; }
+
+- (instancetype)initWithSlider:(NSSlider *)slider {
+    if ((self = [super initWithFrame:slider.frame])) {
+        _slider = slider;
+        self.autoresizingMask = slider.autoresizingMask;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (BOOL)isAccessibilityElement { return NO; }
+
+- (void)mouseDown:(NSEvent *)e {
+    NSSlider *s = _slider;
+    if (!s.enabled) return;
+    NSRect knob = [(NSSliderCell *)s.cell knobRectFlipped:s.isFlipped];
+    CGFloat travel = self.bounds.size.width - knob.size.width;
+    if (travel <= 0) return;
+    // Hold the knob where it was picked up. A click elsewhere on the bar brings its middle to the pointer.
+    CGFloat at = [self convertPoint:e.locationInWindow fromView:nil].x;
+    CGFloat hold = at >= knob.origin.x && at <= NSMaxX(knob) ? at - knob.origin.x : knob.size.width / 2;
+    while (e && e.type != NSEventTypeLeftMouseUp) {
+        CGFloat x = [self convertPoint:e.locationInWindow fromView:nil].x - hold;
+        s.doubleValue = s.minValue + (s.maxValue - s.minValue) * fmin(1, fmax(0, x / travel));
+        [s sendAction:s.action to:s.target];
+        e = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
+    }
+}
+@end
+
 #pragma mark - App (main thread)
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
@@ -749,10 +869,18 @@ static double glassTint(void) {
     dispatch_source_t _terminate;
     BOOL _sessionInactive;
     NSStatusItem *_item;
-    NSMenuItem *_status, *_mute, *_permission, *_keysBusy, *_hideMac, *_login;
-    NSMenu *_positions;
-    NSSlider *_slider, *_balanceSlider;
-    NSTextField *_balanceText;
+    NSMenu *_menu, *_quickMenu;                            // left click, right click
+    NSMenuItem *_status, *_permission, *_keysBusy;
+    MenuRow *_mute, *_night, *_hideMac, *_login;
+    NSMutableArray<MenuRow *> *_positions;
+    NSSlider *_slider, *_balanceSlider, *_cutoffSlider;
+    NSTextField *_balanceText, *_cutoffText;
+    NSMenuItem *_cutoffRow;
+    // The same controls again for the quick menu, because a view can only be in one menu.
+    NSMenuItem *_quickStatus, *_quickCutoffRow;
+    NSSlider *_quickSlider, *_quickCutoffSlider;
+    NSTextField *_quickCutoffText;
+    MenuRow *_quickNight;
     NSString *_uid, *_name, *_problem;
     _Atomic BOOL _muted;
     float _level, _balance;
@@ -870,11 +998,23 @@ static double glassTint(void) {
     saveSetting(@"balances", _uid, _balance);
     [self apply];
 }
-- (void)choosePosition:(NSMenuItem *)item {
-    [NSUserDefaults.standardUserDefaults setInteger:item.tag forKey:kBarPosition];
+- (void)choosePosition:(MenuRow *)row {
+    [NSUserDefaults.standardUserDefaults setInteger:row.number forKey:kBarPosition];
     [self refresh];
     [_hud showLevel:_level muted:_muted];                 // show it there straight away
 }
+- (void)toggleNight:(id)sender {
+    [NSUserDefaults.standardUserDefaults setBool:nightMode() == 0 forKey:@"nightMode"];
+    atomic_store(&gNightOn, nightMode());
+    [self refresh];
+}
+- (void)slideCutoff:(NSSlider *)s {                          // even steps in pitch, to the nearest 5 Hz
+    double hz = round(kCutoffLow * pow(kCutoffHigh / kCutoffLow, s.doubleValue) / 5) * 5;
+    [NSUserDefaults.standardUserDefaults setDouble:hz forKey:@"nightCutoff"];
+    atomic_store(&gCutoff, (float)hz);
+    _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];   // leave the knob under the pointer
+}
+- (NSString *)cutoffLabel { return [NSString stringWithFormat:@"Cut below %d Hz", (int)lround(nightCutoff())]; }
 - (void)restart:(id)sender { [_engine restart]; }
 
 #pragma mark Volume keys
@@ -917,55 +1057,158 @@ static double glassTint(void) {
     s.target = self;
     s.action = action;
     s.continuous = YES;
+    s.autoresizingMask = NSViewWidthSizable;    // follows its box; see fitRows:
     return s;
 }
 
+- (NSMenuItem *)addSlider:(NSSlider *)slider label:(NSTextField *)label to:(NSMenu *)menu {
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 50)];
+    label.frame = NSMakeRect(14, 28, 212, 18);             // labels pad their text by 2 points
+    label.font = [NSFont menuFontOfSize:0];
+    [box addSubview:label];
+    [box addSubview:slider];
+    [box addSubview:[[SliderGrip alloc] initWithSlider:slider]];
+    NSMenuItem *i = [NSMenuItem new];
+    i.view = box;
+    [menu addItem:i];
+    return i;
+}
+
+- (MenuRow *)addRow:(NSString *)title action:(SEL)action to:(NSMenu *)menu {
+    MenuRow *row = [[MenuRow alloc] initWithTitle:title target:self action:action];
+    NSMenuItem *i = [NSMenuItem new];
+    i.view = row;
+    [menu addItem:i];
+    return row;
+}
+
+// Makes our own rows as wide as the menu.
+- (void)fitRows:(NSMenu *)menu {
+    CGFloat width = menu.size.width;
+    for (NSMenuItem *i in menu.itemArray) {
+        if (!i.view) continue;
+        NSRect frame = i.view.frame;
+        frame.size.width = fmax(frame.size.width, width);
+        i.view.frame = frame;
+    }
+}
+
+- (NSSlider *)addVolumeTo:(NSMenu *)menu {
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 30)];
+    NSSlider *slider = [self sliderFrom:0 action:@selector(slide:) centred:NO];
+    [box addSubview:slider];
+    [box addSubview:[[SliderGrip alloc] initWithSlider:slider]];
+    NSMenuItem *i = [NSMenuItem new];
+    i.view = box;
+    [menu addItem:i];
+    return slider;
+}
+
+// Right click: just the volume and Night Mode.
+- (void)buildQuickMenu {
+    NSMenu *m = _quickMenu = [NSMenu new];
+    m.autoenablesItems = NO;
+    m.delegate = self;
+    _quickStatus = [self add:@"Starting…" action:NULL to:m];
+    _quickStatus.enabled = NO;
+    _quickSlider = [self addVolumeTo:m];
+    _quickNight = [self addRow:@"Night Mode (Inactive)" action:@selector(toggleNight:) to:m];
+    _quickCutoffSlider = [self sliderFrom:0 action:@selector(slideCutoff:) centred:NO];
+    _quickCutoffText = [NSTextField labelWithString:@"Cut below 120 Hz"];
+    _quickCutoffRow = [self addSlider:_quickCutoffSlider label:_quickCutoffText to:m];
+}
+
+// Left click: full menu. Right click or Control-click: quick menu. Option-click: Night Mode on or off.
+- (void)iconClicked:(id)sender {
+    if (_item.menu) return;                                // already opening one
+    NSEvent *e = NSApp.currentEvent;
+    // The click can arrive without its modifier keys, so check what's held down right now as well.
+    NSEventModifierFlags held = e.modifierFlags | NSEvent.modifierFlags;
+    BOOL right = e.type == NSEventTypeRightMouseUp, option = (held & NSEventModifierFlagOption) != 0;
+    note([NSString stringWithFormat:@"icon clicked: event %lu, right %d, option %d (in the click %d)", (unsigned long)e.type,
+          right, option, (e.modifierFlags & NSEventModifierFlagOption) != 0]);
+    if (!right && option && _uid) { [self toggleNight:nil]; return; }
+    if (held & NSEventModifierFlagControl) right = YES;
+    // The item opens whichever menu it has when clicked. It's taken away again in menuDidClose:,
+    // or the next click would open it without coming through here.
+    _item.menu = right ? _quickMenu : _menu;
+    [_item.button performClick:nil];
+}
+
+- (void)menuDidClose:(NSMenu *)menu { _item.menu = nil; }
+
 - (void)buildMenu {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSMenu *m = [NSMenu new];
+    NSMenu *m = _menu = [NSMenu new];
     m.autoenablesItems = NO;
     m.delegate = self;
     _status = [self add:@"Starting…" action:NULL to:m];
     _status.enabled = NO;
 
-    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 30)];
-    _slider = [self sliderFrom:0 action:@selector(slide:) centred:NO];
-    [box addSubview:_slider];
-    NSMenuItem *row = [NSMenuItem new];
-    row.view = box;
-    [m addItem:row];
+    _slider = [self addVolumeTo:m];
 
-    _mute = [self add:@"Mute" action:@selector(toggleMute:) to:m];
+    _mute = [self addRow:@"Mute" action:@selector(toggleMute:) to:m];
 
-    NSView *balanceBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 50)];
-    _balanceText = [NSTextField labelWithString:@"Balance"];
-    _balanceText.font = [NSFont menuFontOfSize:0];
     _balanceSlider = [self sliderFrom:-1 action:@selector(slideBalance:) centred:YES];
-    [balanceBox addSubview:_balanceText];
-    [balanceBox addSubview:_balanceSlider];
-    NSMenuItem *balanceRow = [NSMenuItem new];
-    balanceRow.view = balanceBox;
-    [m addItem:balanceRow];
+    _balanceText = [NSTextField labelWithString:@"Balance"];
+    [self addSlider:_balanceSlider label:_balanceText to:m];
+    _night = [self addRow:@"Night Mode (Inactive)" action:@selector(toggleNight:) to:m];
+    _cutoffSlider = [self sliderFrom:0 action:@selector(slideCutoff:) centred:NO];
+    _cutoffText = [NSTextField labelWithString:@"Cut below 120 Hz"];
+    _cutoffRow = [self addSlider:_cutoffSlider label:_cutoffText to:m];
     [m addItem:NSMenuItem.separatorItem];
     _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
     _keysBusy = [self add:@"Another app is using the volume keys" action:NULL to:m];
     _keysBusy.enabled = NO;
     [self add:@"Restart Audio" action:@selector(restart:) to:m];
     NSMenuItem *position = [self add:@"Volume Bar Position" action:NULL to:m];
-    _positions = [NSMenu new];
+    NSMenu *positionMenu = [NSMenu new];
+    _positions = [NSMutableArray new];
     NSString *names[BarPositions] = { @"Lower Middle", @"Lower Left", @"Lower Right", @"Top Middle", @"Top Left", @"Top Right" };
-    for (NSInteger i = 0; i < BarPositions; i++)
-        [self add:names[i] action:@selector(choosePosition:) to:_positions].tag = i;
-    position.submenu = _positions;
-    _hideMac = [self add:@"Hide macOS Volume Bar" action:@selector(toggleMacBar:) to:m];
-    _login = [self add:@"Open at Login" action:@selector(toggleLogin:) to:m];
+    for (NSInteger i = 0; i < BarPositions; i++) {
+        MenuRow *row = [self addRow:names[i] action:@selector(choosePosition:) to:positionMenu];
+        row.number = i;
+        [_positions addObject:row];
+    }
+    position.submenu = positionMenu;
+    _hideMac = [self addRow:@"Hide macOS Volume Bar" action:@selector(toggleMacBar:) to:m];
+    _login = [self addRow:@"Open at Login" action:@selector(toggleLogin:) to:m];
     [m addItem:NSMenuItem.separatorItem];
     [self add:@"Quit (display returns to full volume)" action:@selector(quit:) to:m];
-    _item.menu = m;
-    [self refresh];
+    [self buildQuickMenu];
+    _item.button.target = self;
+    _item.button.action = @selector(iconClicked:);
+    [_item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
+    [self refresh];                            // first, so hidden items don't widen the menu
+    [self fitRows:m];
+    [self fitRows:_quickMenu];
+    [self fitRows:positionMenu];
 }
 
 - (void)menuWillOpen:(NSMenu *)menu { [self refresh]; [self updateKeys]; }
+
+// The menu bar icon. With Night Mode on, a small moon takes the place of the sound waves.
+- (NSImage *)iconMuted:(BOOL)muted night:(BOOL)night {
+    if (!night)
+        return [NSImage imageWithSystemSymbolName:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
+                         accessibilityDescription:@"HDMI Volume"];
+    NSImage *(^symbol)(NSString *, CGFloat) = ^NSImage *(NSString *name, CGFloat size) {
+        return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
+            imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]];
+    };
+    NSImage *speaker = symbol(muted ? @"speaker.slash.fill" : @"speaker.fill", 14), *moon = symbol(@"moon.fill", 9);
+    NSSize s = speaker.size, m = moon.size;
+    CGFloat overlap = muted ? 4 : 0, height = fmax(s.height, 16);
+    NSImage *icon = [NSImage imageWithSize:NSMakeSize(s.width + m.width - overlap, height) flipped:NO
+                            drawingHandler:^BOOL(NSRect r) {
+        [speaker drawInRect:NSMakeRect(0, (height - s.height) / 2, s.width, s.height)];
+        [moon drawInRect:NSMakeRect(s.width - overlap, height - m.height, m.width, m.height)];
+        return YES;
+    }];
+    icon.template = YES;                       // macOS colours it to suit the menu bar
+    icon.accessibilityDescription = @"HDMI Volume, Night Mode active";
+    return icon;
+}
 
 - (void)refresh {
     BOOL on = _uid != nil, off = _muted || _level <= 0;
@@ -973,29 +1216,34 @@ static double glassTint(void) {
     else if (on) _status.title = [NSString stringWithFormat:@"%@: %@", _name,
                      _muted ? @"Muted" : [NSString stringWithFormat:@"%d%%", (int)lroundf(_level * 100)]];
     else _status.title = [NSString stringWithFormat:@"Not needed for %@", _name ?: @"this output"];
-    _slider.enabled = on;
-    _slider.floatValue = _level;
+    _quickStatus.title = _status.title;
+    _slider.enabled = _quickSlider.enabled = on;
+    _slider.floatValue = _quickSlider.floatValue = _level;
+    for (MenuRow *row in @[ _night, _quickNight ]) {
+        row.enabled = on;
+        row.on = nightMode() != 0;
+        row.title = row.on ? @"Night Mode (Active)" : @"Night Mode (Inactive)";
+    }
+    _cutoffRow.hidden = _quickCutoffRow.hidden = !(on && nightMode());
+    _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];
+    _cutoffSlider.doubleValue = _quickCutoffSlider.doubleValue =
+        log(nightCutoff() / kCutoffLow) / log(kCutoffHigh / kCutoffLow);
     _balanceSlider.enabled = on;
     _balanceSlider.floatValue = _balance;
     _balanceText.stringValue = _balance == 0 ? @"Balance: Centre" :
         [NSString stringWithFormat:@"Balance: %d%% %@", (int)lroundf(fabsf(_balance) * 100), _balance < 0 ? @"left" : @"right"];
     _balanceText.textColor = on ? NSColor.labelColor : NSColor.disabledControlTextColor;
     _mute.enabled = on;
-    _mute.state = _muted ? NSControlStateValueOn : NSControlStateValueOff;
+    _mute.on = _muted;
     _permission.hidden = !(on && _suspicious);
     _keysBusy.hidden = !(on && gKeysBusy);
-    for (NSMenuItem *i in _positions.itemArray)
-        i.state = i.tag == barPosition() ? NSControlStateValueOn : NSControlStateValueOff;
-    _hideMac.state = [NSUserDefaults.standardUserDefaults boolForKey:@"showMacBar"] ? NSControlStateValueOff : NSControlStateValueOn;
-    _login.state = self.opensAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
-    // macOS indents every title when any item is ticked, so move the custom rows to match.
-    BOOL ticked = _mute.state == NSControlStateValueOn || _hideMac.state == NSControlStateValueOn || _login.state == NSControlStateValueOn;
-    CGFloat x = ticked ? 30 : 16;
-    _slider.frame = NSMakeRect(x, 4, 224 - x, 22);
-    _balanceSlider.frame = _slider.frame;
-    _balanceText.frame = NSMakeRect(x - 2, 28, 226 - x, 18);   // labels pad their text by 2 points
-    _item.button.image = [NSImage imageWithSystemSymbolName:on && off ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
-                                  accessibilityDescription:@"HDMI Volume"];
+    for (MenuRow *row in _positions) row.on = row.number == barPosition();
+    _hideMac.on = ![NSUserDefaults.standardUserDefaults boolForKey:@"showMacBar"];
+    _login.on = self.opensAtLogin;
+    BOOL night = on && nightMode();
+    CGFloat length = night ? NSVariableStatusItemLength : NSSquareStatusItemLength;   // the moon needs more room
+    if (_item.length != length) _item.length = length;
+    _item.button.image = [self iconMuted:on && off night:night];
     _item.button.appearsDisabled = !on;
 }
 
@@ -1027,6 +1275,7 @@ static double glassTint(void) {
     } else if (![s registerAndReturnError:&err]) {
         if (s.status == SMAppServiceStatusRequiresApproval) {
             // It was switched off in System Settings, and only the user can switch it back on.
+            [_menu cancelTracking];
             [SMAppService openSystemSettingsLoginItems];
         } else {
             err = nil;
@@ -1041,7 +1290,10 @@ static double glassTint(void) {
                  [plist writeToURL:agent error:&err];
         }
     }
-    if (!ok && err) [[NSAlert alertWithError:err] runModal];
+    if (!ok && err) {
+        [_menu cancelTracking];               // close the menu before showing the message
+        dispatch_async(dispatch_get_main_queue(), ^{ [[NSAlert alertWithError:err] runModal]; });
+    }
     [self refresh];
 }
 
