@@ -17,9 +17,10 @@
 
 #pragma mark - Audio thread
 
-static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0, gNightOn = 0, gCutoff = 120;
+static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0, gNightOn = 0, gCutoff = 120, gEvenOn = 0, gEvenAmount = 0.5f;
 static _Atomic uint64_t gCallbacks = 0;
 static HVNight gNight;
+static HVLevel gLevel;
 static float gGain[HV_SIDES], gSmoothing = 0.004f;   // written by the engine only while IO is stopped
 
 static uint32_t channelsOf(const AudioBufferList *list, HVChannel *ch, BOOL clear) {
@@ -46,9 +47,11 @@ static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     float target[HV_SIDES];
     hv_targets(atomic_load_explicit(&gTarget, memory_order_relaxed),
                atomic_load_explicit(&gBalance, memory_order_relaxed), target);
-    float peak = hv_process_night(in, nIn, out, nOut, gGain, target, gSmoothing, &gNight,
-                                  atomic_load_explicit(&gNightOn, memory_order_relaxed),
-                                  atomic_load_explicit(&gCutoff, memory_order_relaxed));
+    float peak = hv_render(in, nIn, out, nOut, gGain, target, gSmoothing, &gNight,
+                           atomic_load_explicit(&gNightOn, memory_order_relaxed),
+                           atomic_load_explicit(&gCutoff, memory_order_relaxed), &gLevel,
+                           atomic_load_explicit(&gEvenOn, memory_order_relaxed),
+                           atomic_load_explicit(&gEvenAmount, memory_order_relaxed));
     if (peak > atomic_load_explicit(&gPeak, memory_order_relaxed))
         atomic_store_explicit(&gPeak, peak, memory_order_relaxed);
     atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
@@ -74,6 +77,13 @@ static const double kCutoffLow = 40, kCutoffHigh = 300;      // Hz
 static double nightCutoff(void) {
     double hz = [NSUserDefaults.standardUserDefaults doubleForKey:@"nightCutoff"];
     return hz > 0 ? fmin(kCutoffHigh, fmax(kCutoffLow, hz)) : 120;
+}
+
+static float evenOut(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"evenOut"] ? 1 : 0; }
+
+static float evenAmount(void) {                              // 0 changes nothing, 1 is strong
+    NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:@"evenAmount"];
+    return [n isKindOfClass:NSNumber.class] ? fminf(1, fmaxf(0, n.floatValue)) : 0.5f;
 }
 
 // Night Mode schedule. Times are minutes after midnight.
@@ -400,6 +410,9 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     atomic_store(&gNightOn, nightMode());
     atomic_store(&gCutoff, (float)nightCutoff());
     hv_night_setup(&gNight, _format.mSampleRate, nightCutoff(), nightMode());
+    atomic_store(&gEvenOn, evenOut());
+    atomic_store(&gEvenAmount, evenAmount());
+    hv_level_setup(&gLevel, _format.mSampleRate, evenAmount() > 0 ? evenOut() : 0);
     atomic_store(&gPeak, 0);
     _lastCallbacks = atomic_load(&gCallbacks);
     _silentTicks = _stalledTicks = 0;
@@ -1070,16 +1083,16 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     NSStatusItem *_item;
     NSMenu *_menu, *_quickMenu;                            // left click, right click
     NSMenuItem *_status, *_permission, *_keysBusy;
-    MenuRow *_mute, *_night, *_hideMac, *_login;
+    MenuRow *_mute, *_night, *_even, *_hideMac, *_login;
     NSMutableArray<MenuRow *> *_positions;
-    NSSlider *_slider, *_balanceSlider, *_cutoffSlider;
-    NSTextField *_balanceText, *_cutoffText;
-    NSMenuItem *_cutoffRow;
+    NSSlider *_slider, *_balanceSlider, *_cutoffSlider, *_evenSlider;
+    NSTextField *_balanceText, *_cutoffText, *_evenText;
+    NSMenuItem *_cutoffRow, *_evenRow;
     // The same controls again for the quick menu, because a view can only be in one menu.
-    NSMenuItem *_quickStatus, *_quickCutoffRow;
-    NSSlider *_quickSlider, *_quickCutoffSlider;
-    NSTextField *_quickCutoffText;
-    MenuRow *_quickNight;
+    NSMenuItem *_quickStatus, *_quickCutoffRow, *_quickEvenRow;
+    NSSlider *_quickSlider, *_quickCutoffSlider, *_quickEvenSlider;
+    NSTextField *_quickCutoffText, *_quickEvenText;
+    MenuRow *_quickNight, *_quickEven;
     NSMenuItem *_blackItem, *_scheduleItem;
     NSMutableArray<MenuRow *> *_blackRows;
     MenuRow *_schedule;
@@ -1224,6 +1237,17 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     atomic_store(&gCutoff, (float)hz);
     _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];   // leave the knob under the pointer
 }
+- (void)toggleEven:(id)sender {
+    [NSUserDefaults.standardUserDefaults setBool:evenOut() == 0 forKey:@"evenOut"];
+    atomic_store(&gEvenOn, evenOut());
+    note(evenOut() ? @"Even Out Volume on" : @"Even Out Volume off");
+    [self refresh];
+}
+- (void)slideEven:(NSSlider *)s {                            // to the nearest 5%
+    [NSUserDefaults.standardUserDefaults setDouble:round(s.doubleValue * 20) / 20 forKey:@"evenAmount"];
+    atomic_store(&gEvenAmount, evenAmount());
+    _evenText.stringValue = _quickEvenText.stringValue = [self evenLabel];         // leave the knob under the pointer
+}
 
 #pragma mark Black screen and schedule
 
@@ -1312,6 +1336,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _endText.stringValue = [@"Off at " stringByAppendingString:[self clock:nightEnd()]];
 }
 
+- (NSString *)evenLabel { return [NSString stringWithFormat:@"Strength: %d%%", (int)lroundf(evenAmount() * 100)]; }
 - (NSString *)cutoffLabel { return [NSString stringWithFormat:@"Cut below %d Hz", (int)lround(nightCutoff())]; }
 - (void)restart:(id)sender { [_engine restart]; }
 
@@ -1402,7 +1427,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     return slider;
 }
 
-// Right click: just the volume and Night Mode.
+// Right click: just the volume, Night Mode and Even Out Volume.
 - (void)buildQuickMenu {
     NSMenu *m = _quickMenu = [NSMenu new];
     m.autoenablesItems = NO;
@@ -1414,6 +1439,10 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _quickCutoffSlider = [self sliderFrom:0 action:@selector(slideCutoff:) centred:NO];
     _quickCutoffText = [NSTextField labelWithString:@"Cut below 120 Hz"];
     _quickCutoffRow = [self addSlider:_quickCutoffSlider label:_quickCutoffText to:m];
+    _quickEven = [self addRow:@"Even Out Volume (Inactive)" action:@selector(toggleEven:) to:m];
+    _quickEvenSlider = [self sliderFrom:0 action:@selector(slideEven:) centred:NO];
+    _quickEvenText = [NSTextField labelWithString:@"Strength: 50%"];
+    _quickEvenRow = [self addSlider:_quickEvenSlider label:_quickEvenText to:m];
 }
 
 // Left click: full menu. Right click or Control-click: quick menu. Option-click: Night Mode on or off.
@@ -1468,6 +1497,10 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _endText = [NSTextField labelWithString:@"Off at"];
     [self addSlider:_endSlider label:_endText to:scheduleMenu];
     _scheduleItem.submenu = scheduleMenu;
+    _even = [self addRow:@"Even Out Volume (Inactive)" action:@selector(toggleEven:) to:m];
+    _evenSlider = [self sliderFrom:0 action:@selector(slideEven:) centred:NO];
+    _evenText = [NSTextField labelWithString:@"Strength: 50%"];
+    _evenRow = [self addSlider:_evenSlider label:_evenText to:m];
     _blackItem = [self add:@"Black Screen (Inactive)" action:NULL to:m];
     _blackItem.submenu = [NSMenu new];
     _blackItem.submenu.autoenablesItems = NO;
@@ -1544,6 +1577,14 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];
     _cutoffSlider.doubleValue = _quickCutoffSlider.doubleValue =
         log(nightCutoff() / kCutoffLow) / log(kCutoffHigh / kCutoffLow);
+    for (MenuRow *row in @[ _even, _quickEven ]) {
+        row.enabled = on;
+        row.on = evenOut() != 0;
+        row.title = row.on ? @"Even Out Volume (Active)" : @"Even Out Volume (Inactive)";
+    }
+    _evenRow.hidden = _quickEvenRow.hidden = !(on && evenOut());
+    _evenText.stringValue = _quickEvenText.stringValue = [self evenLabel];
+    _evenSlider.floatValue = _quickEvenSlider.floatValue = evenAmount();
     BOOL scheduled = [NSUserDefaults.standardUserDefaults boolForKey:@"nightSchedule"];
     _schedule.on = scheduled;
     _scheduleItem.title = scheduled ? @"Night Mode Schedule (Active)" : @"Night Mode Schedule (Inactive)";

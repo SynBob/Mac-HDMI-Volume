@@ -2,13 +2,13 @@
 
 # HDMI Volume for Mac
 
-Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, a night mode that cuts bass, and a black screen for when you only want the sound.
+Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, a night mode that cuts bass, a compressor and limiter that even out loud and quiet parts, and a black screen for when you only want the sound.
 
 When a Mac plays sound through a TV or monitor, macOS often greys out the volume slider and the volume keys stop working. This small menu bar app brings them back by adjusting the sound in software, as Windows and Linux do. It needs macOS 14.2 or later and installs no drivers.
 
 <img src="docs/volume-bar.png" width="343" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="522" alt="HDMI Volume menu on a Mac, with volume, balance and Night Mode sliders and the Night Mode schedule">
+<img src="docs/even-out-volume.png" width="305" alt="HDMI Volume menu on a Mac, with volume and balance sliders, Night Mode, and Even Out Volume at 50% strength">
 
 It helps if:
 
@@ -37,10 +37,14 @@ The volume keys need no permission.
 
 ## Use
 
-- **Click** the menu bar icon for the full menu, or **right-click** for just the volume and Night Mode. **Option-click** switches Night Mode on or off with the cutoff you last chose.
+- **Click** the menu bar icon for the full menu, or **right-click** for just the volume, Night Mode and Even Out Volume. **Option-click** switches Night Mode on or off with the cutoff you last chose.
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
 - **Night Mode** cuts bass, the part that travels through walls. Turn it on to show a slider for the cutoff, from 40 to 300 Hz. It starts at 120 Hz. While it's on, the menu bar icon shows a small moon. Well above the cutoff, the sound is unchanged.
 - **Night Mode Schedule** switches Night Mode on and off at times you choose. If you switch it by hand, that lasts until the next scheduled time.
+
+  <img src="docs/menu.png" width="522" alt="Night Mode Schedule open in the menu, turning on at 5:30 PM and off at 7:00 AM">
+
+- **Even Out Volume** makes quiet parts louder and loud parts quieter, so you can hear speech without reaching for the volume when the action starts. Windows calls this Loudness Equalization. Turn it on to show a slider for the strength; 0% changes nothing. It is off to begin with.
 - **Black Screen** turns a display black while its sound keeps playing, for a TV that only has to be on to pass the audio along. On an OLED, black pixels are off, so it reduces the risk of burn-in. Choose the display from the list; the one playing the sound comes first. Your other displays keep working, so extend the desktop rather than mirroring it. Click the black display to bring it back. If every display is black, any key works too. Displays won't go to sleep by themselves while one is black. If you put the Mac to sleep, the picture returns when it wakes.
 - **Hide macOS Volume Bar** stops macOS showing its own bar as well. It only applies while the app is controlling a display; other outputs work as usual.
 - Choose where the on-screen bar appears under **Volume Bar Position** in the menu:
@@ -61,10 +65,13 @@ HDMI and DisplayPort outputs usually don't report a volume control to macOS, so 
 No. It lowers the sound before it leaves the Mac, so it works even if the TV ignores volume commands. The TV remote still works separately.
 
 **Does it lower the sound quality?**
-Not audibly. It doesn't resample or compress. At 100%, with the balance centred and Night Mode off, the samples aren't changed. Turning down in software uses up some bit depth, so choose a 24-bit format for the display in Audio MIDI Setup if there is one.
+Not audibly. It doesn't resample. At 100%, with the balance centred and Night Mode and Even Out Volume off, the samples aren't changed. Turning down in software uses up some bit depth, so choose a 24-bit format for the display in Audio MIDI Setup if there is one.
 
 **Can it cut the bass at night?**
-Yes. Option-click the menu bar icon to switch Night Mode on, and again to switch it off. It lowers bass only; it doesn't even out loud and quiet scenes.
+Yes. Option-click the menu bar icon to switch Night Mode on, and again to switch it off. It lowers bass only.
+
+**Can it make speech easier to hear in films?**
+Yes. Turn on **Even Out Volume**. At the middle strength, quiet speech comes up by as much as 10 dB and loud scenes come down. It leaves near-silence alone, so it doesn't lift hiss. Music loses some of its punch, so you may want it off for that. It adds 1.5 ms of delay, too little to notice.
 
 **Can I use a TV for sound only, with the picture off?**
 Yes. Open **Black Screen** in the menu and choose the TV. It stays on and keeps playing, and you can carry on working on another display. An OLED or mini-LED TV goes fully or almost fully dark; an ordinary LCD may still glow a little.
