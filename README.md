@@ -18,8 +18,8 @@ It helps if:
 
 In Terminal:
 
-    git clone https://github.com/b0bgh0sh/mac-hdmi-volume.git
-    cd mac-hdmi-volume
+    git clone https://github.com/SynBob/Mac-HDMI-Volume.git
+    cd Mac-HDMI-Volume
     bash install.sh
 
 It needs Apple's Command Line Tools (`xcode-select --install`). The installer asks who the app is for:
