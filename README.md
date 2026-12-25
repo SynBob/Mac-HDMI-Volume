@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="HDMI Volume app icon">
+
 # HDMI Volume for Mac
 
 Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, a night mode that cuts bass, and a black screen for when you only want the sound.
