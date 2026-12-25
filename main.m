@@ -6,11 +6,13 @@
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #import <IOKit/hidsystem/IOHIDServiceClient.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <os/log.h>
 #include <stdatomic.h>
+#include <time.h>
 #include "hv_dsp.h"
 
 #pragma mark - Audio thread
@@ -73,6 +75,40 @@ static double nightCutoff(void) {
     double hz = [NSUserDefaults.standardUserDefaults doubleForKey:@"nightCutoff"];
     return hz > 0 ? fmin(kCutoffHigh, fmax(kCutoffLow, hz)) : 120;
 }
+
+// Night Mode schedule. Times are minutes after midnight.
+static int scheduleTime(NSString *key, int fallback) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    return [n isKindOfClass:NSNumber.class] ? ((n.intValue % 1440) + 1440) % 1440 : fallback;
+}
+static int nightStart(void) { return scheduleTime(@"nightStart", 22 * 60); }
+static int nightEnd(void) { return scheduleTime(@"nightEnd", 7 * 60); }
+
+// SCHEDULE-BEGIN
+// The last time the clock showed this many minutes after midnight.
+static time_t lastTime(int minutes, time_t now) {
+    struct tm t;
+    localtime_r(&now, &t);
+    int day = t.tm_mday;
+    for (int back = 0; ; back++) {
+        t.tm_mday = day - back;
+        t.tm_hour = minutes / 60; t.tm_min = minutes % 60; t.tm_sec = 0; t.tm_isdst = -1;
+        struct tm copy = t;
+        time_t then = mktime(&copy);
+        if (then <= now || back == 2) return then;
+    }
+}
+
+// Whether the schedule has something to do: 1 turn on, 0 turn off, -1 leave it alone. It acts once for
+// each scheduled time, so a change made by hand lasts until the next one. A time that passed while
+// the Mac was asleep or off is caught up with afterwards.
+static int scheduleAction(int start, int end, time_t now, time_t handled) {
+    if (start == end) return -1;
+    time_t on = lastTime(start, now), off = lastTime(end, now);
+    if (handled <= now && (on > off ? on : off) <= handled) return -1;
+    return on > off;
+}
+// SCHEDULE-END
 
 static void saveSetting(NSString *key, NSString *uid, float value) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -752,6 +788,168 @@ static double glassTint(void) {
 }
 @end
 
+#pragma mark - Black screen (main thread)
+
+// Covers chosen displays in black while sound keeps playing, for a TV that's only there for its audio.
+// It has to stay awake to pass the sound on, so this also stops displays sleeping.
+// While another display is still in use, typing and clicking there work as usual, and a click on the
+// black display brings it back. If every display is black, any key or click brings them all back.
+@interface BlackView : NSView
+@end
+
+@implementation BlackView
+- (void)drawRect:(NSRect)dirty { [NSColor.blackColor setFill]; NSRectFill(dirty); }
+- (BOOL)isOpaque { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (void)resetCursorRects {                     // an empty picture for a pointer
+    NSImage *nothing = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+    [self addCursorRect:self.bounds cursor:[[NSCursor alloc] initWithImage:nothing hotSpot:NSMakePoint(0, 0)]];
+}
+@end
+
+@interface BlackWindow : NSPanel
+@property (nonatomic, copy) void (^onInput)(void);
+@property (nonatomic) BOOL takesKeys;
+@end
+
+@implementation BlackWindow
+- (BOOL)canBecomeKeyWindow { return _takesKeys; }
+- (void)sendEvent:(NSEvent *)e {
+    if (e.type == NSEventTypeKeyDown || e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown) {
+        // Let go of the window after it has finished with this event.
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self.onInput) self.onInput(); });
+        return;
+    }
+    [super sendEvent:e];
+}
+@end
+
+static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue]; }
+
+@interface BlackScreen : NSObject
+@property (nonatomic, copy) void (^onChange)(void);
+- (BOOL)covers:(CGDirectDisplayID)display;
+- (BOOL)active;
+- (void)toggle:(CGDirectDisplayID)display;
+- (void)willSleep;
+- (void)didWake;
+- (void)end;
+@end
+
+@implementation BlackScreen {
+    NSMutableDictionary<NSNumber *, BlackWindow *> *_windows;
+    BOOL _everything;                                      // no display left to see
+    BOOL _asleep;
+    IOPMAssertionID _awake;
+    NSRunningApplication *_previous;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _windows = [NSMutableDictionary new];
+        __weak BlackScreen *weak = self;
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [weak displaysChanged]; }];
+    }
+    return self;
+}
+
+- (BOOL)covers:(CGDirectDisplayID)display { return _windows[@(display)] != nil; }
+- (BOOL)active { return _windows.count > 0; }
+
+- (BOOL)coversEverything {
+    for (NSScreen *s in NSScreen.screens) if (![self covers:displayOf(s)]) return NO;
+    return YES;
+}
+
+- (void)toggle:(CGDirectDisplayID)display {
+    if ([self covers:display]) {
+        if (_everything) { [self end]; return; }
+        [_windows[@(display)] orderOut:nil];
+        [_windows removeObjectForKey:@(display)];
+        [self update];
+        return;
+    }
+    for (NSScreen *s in NSScreen.screens) {
+        if (displayOf(s) != display) continue;
+        // Non-activating, so that a click on it doesn't take you out of the app you're using.
+        BlackWindow *w = [[BlackWindow alloc] initWithContentRect:s.frame
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+        w.releasedWhenClosed = NO;
+        w.hidesOnDeactivate = NO;
+        w.hasShadow = NO;
+        w.opaque = YES;
+        w.backgroundColor = NSColor.blackColor;
+        w.level = CGShieldingWindowLevel();                // above the menu bar, notifications and full-screen video
+        w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+        w.contentView = [[BlackView alloc] initWithFrame:NSMakeRect(0, 0, s.frame.size.width, s.frame.size.height)];
+        __weak BlackScreen *weak = self;
+        w.onInput = ^{ if ([weak covers:display]) [weak toggle:display]; };
+        [w setFrame:s.frame display:YES];
+        [w orderFrontRegardless];
+        _windows[@(display)] = w;
+        [self update];
+        return;
+    }
+}
+
+- (void)update {
+    if (self.active && !_awake &&
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                    CFSTR("HDMI Volume: black screen, sound still playing"), &_awake) != kIOReturnSuccess) _awake = 0;
+    if (!self.active && _awake) { IOPMAssertionRelease(_awake); _awake = 0; }
+
+    BOOL everything = self.active && [self coversEverything];
+    for (BlackWindow *w in _windows.allValues) w.takesKeys = everything;
+    if (everything && !_everything) {
+        _previous = NSWorkspace.sharedWorkspace.frontmostApplication;
+        [NSApp activateIgnoringOtherApps:YES];             // to receive key presses and hide the pointer
+        [_windows.allValues.firstObject makeKeyAndOrderFront:nil];
+    }
+    _everything = everything;
+    note([NSString stringWithFormat:@"black screen on %lu display(s), all %d, kept awake %d",
+          (unsigned long)_windows.count, everything, _awake != 0]);
+    if (_onChange) _onChange();
+}
+
+// Stay black while the Mac goes to sleep, so the picture doesn't flash up in a dark room,
+// and bring it back on waking.
+- (void)willSleep { _asleep = self.active; }
+- (void)didWake { if (_asleep) [self end]; }
+
+- (void)end {
+    _asleep = NO;
+    if (!self.active) return;
+    for (BlackWindow *w in _windows.allValues) [w orderOut:nil];
+    [_windows removeAllObjects];
+    if (NSApp.active && _previous) {                       // back to what was in front before
+        [NSApp yieldActivationToApplication:_previous];
+        [_previous activateWithOptions:0];
+    }
+    _previous = nil;
+    [self update];
+}
+
+// A display was connected, disconnected or changed size.
+- (void)displaysChanged {
+    if (!self.active || _asleep) return;                   // displays come and go around sleep
+    NSMutableSet<NSNumber *> *present = [NSMutableSet new];
+    for (NSScreen *s in NSScreen.screens) {
+        [present addObject:@(displayOf(s))];
+        [_windows[@(displayOf(s))] setFrame:s.frame display:YES];
+    }
+    for (NSNumber *display in _windows.allKeys) {
+        if ([present containsObject:display]) continue;
+        [_windows[display] orderOut:nil];
+        [_windows removeObjectForKey:display];
+    }
+    // Never leave only black displays because the one in use was unplugged.
+    if (self.active && !_everything && [self coversEverything]) [self end];
+    else [self update];
+}
+@end
+
 #pragma mark - Menu rows
 
 // An ordinary menu item closes the menu when chosen. This looks like one but leaves the menu open,
@@ -865,6 +1063,7 @@ static double glassTint(void) {
 @implementation App {
     Engine *_engine;
     HUD *_hud;
+    BlackScreen *_black;
     VolumeKeys *_volumeKeys;
     dispatch_source_t _terminate;
     BOOL _sessionInactive;
@@ -881,6 +1080,13 @@ static double glassTint(void) {
     NSSlider *_quickSlider, *_quickCutoffSlider;
     NSTextField *_quickCutoffText;
     MenuRow *_quickNight;
+    NSMenuItem *_blackItem, *_scheduleItem;
+    NSMutableArray<MenuRow *> *_blackRows;
+    MenuRow *_schedule;
+    NSSlider *_startSlider, *_endSlider;
+    NSTextField *_startText, *_endText;
+    NSTimer *_scheduleTimer;
+    BOOL _scheduleEdited;
     NSString *_uid, *_name, *_problem;
     _Atomic BOOL _muted;
     float _level, _balance;
@@ -891,6 +1097,9 @@ static double glassTint(void) {
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     _level = 0.5f;
     _hud = [HUD new];
+    _black = [BlackScreen new];
+    __weak App *me = self;
+    _black.onChange = ^{ [me refresh]; };
     [self buildMenu];
 
     _engine = [Engine new];
@@ -905,11 +1114,11 @@ static double glassTint(void) {
 
     NSNotificationCenter *power = NSWorkspace.sharedWorkspace.notificationCenter;
     [power addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil
-                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine willSleep]; }];
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black willSleep]; [a->_engine willSleep]; } }];
     [power addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
-                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine didWake]; }];
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black didWake]; [a->_engine didWake]; [a runSchedule]; } }];
     [power addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
-                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) [a->_engine displayDidWake]; }];
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black didWake]; [a->_engine displayDidWake]; } }];
 
     [self watchVolumeKeys];
     _volumeKeys = [VolumeKeys new];
@@ -923,9 +1132,10 @@ static double glassTint(void) {
     }];
     // Remapped keys affect every account, so give them back while another user is on screen.
     [power addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
-                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { a->_sessionInactive = YES; [a updateKeys]; } }];
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { a->_sessionInactive = YES; [a->_black end]; [a updateKeys]; } }];
     [power addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
                    usingBlock:^(NSNotification *n) { App *a = weak; if (a) { a->_sessionInactive = NO; [a updateKeys]; } }];
+    [self startSchedule];
     // The installer stops the app with SIGTERM. Quit properly, so the keys are given back.
     signal(SIGTERM, SIG_IGN);
     _terminate = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
@@ -1014,6 +1224,94 @@ static double glassTint(void) {
     atomic_store(&gCutoff, (float)hz);
     _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];   // leave the knob under the pointer
 }
+
+#pragma mark Black screen and schedule
+
+// One row for each display, starting with the one playing the sound.
+- (void)listDisplays {
+    NSMenu *menu = _blackItem.submenu;
+    [menu removeAllItems];
+    _blackRows = [NSMutableArray new];
+    for (int pass = 0; pass < 2; pass++) {
+        for (NSScreen *s in NSScreen.screens) {
+            BOOL audio = _name && [s.localizedName isEqualToString:_name];
+            if (audio != (pass == 0)) continue;
+            NSString *title = audio ? [s.localizedName stringByAppendingString:@" (Playing Audio)"] : s.localizedName;
+            MenuRow *row = [self addRow:title action:@selector(toggleBlack:) to:menu];
+            row.number = displayOf(s);
+            row.on = [_black covers:displayOf(s)];
+            [_blackRows addObject:row];
+        }
+    }
+    [self add:@"Click a black display to bring it back" action:NULL to:menu].enabled = NO;
+    [self fitRows:menu];
+}
+
+- (void)toggleBlack:(MenuRow *)row {
+    CGDirectDisplayID display = (CGDirectDisplayID)row.number;
+    if ([_black covers:display]) { [_black toggle:display]; return; }
+    [_menu cancelTracking];                    // the menu may be on the display about to go black
+    dispatch_async(dispatch_get_main_queue(), ^{ [self->_black toggle:display]; });
+}
+
+- (void)startSchedule {
+    [_scheduleTimer invalidate];
+    _scheduleTimer = nil;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"nightSchedule"]) return;
+    __weak App *weak = self;
+    _scheduleTimer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:20] interval:20 repeats:YES
+                                                 block:^(NSTimer *t) { [weak runSchedule]; }];
+    _scheduleTimer.tolerance = 10;
+    [NSRunLoop.mainRunLoop addTimer:_scheduleTimer forMode:NSRunLoopCommonModes];
+    [self runSchedule];
+}
+
+- (void)runSchedule {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d boolForKey:@"nightSchedule"] || _scheduleEdited) return;      // wait until the times are chosen
+    time_t now = time(NULL);
+    int action = scheduleAction(nightStart(), nightEnd(), now, (time_t)[d doubleForKey:@"nightHandled"]);
+    if (action < 0) return;
+    [d setDouble:(double)now forKey:@"nightHandled"];
+    if ((nightMode() != 0) == action) return;
+    note(action ? @"schedule: Night Mode on" : @"schedule: Night Mode off");
+    [self toggleNight:nil];
+}
+
+// Switching the schedule on, or changing its times, applies it to the present moment.
+- (void)applyScheduleNow {
+    _scheduleEdited = NO;
+    [NSUserDefaults.standardUserDefaults setDouble:0 forKey:@"nightHandled"];
+    [self startSchedule];
+}
+
+- (void)toggleSchedule:(id)sender {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setBool:![d boolForKey:@"nightSchedule"] forKey:@"nightSchedule"];
+    [self applyScheduleNow];
+    [self refresh];
+}
+
+// Half-hour steps from noon to noon, so that a night runs from left to right.
+- (void)slideTime:(NSSlider *)s {
+    int minutes = (12 * 60 + (int)lround(s.doubleValue * 47) * 30) % 1440;
+    BOOL start = s == _startSlider;
+    if (minutes == (start ? nightEnd() : nightStart())) return;           // it can't start and end together
+    [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:start ? @"nightStart" : @"nightEnd"];
+    _scheduleEdited = YES;                                                // applied when the menu closes
+    [self showTimes];
+}
+
+- (NSString *)clock:(int)minutes {
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:(double)lastTime(minutes, time(NULL))];
+    return [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle];
+}
+
+- (void)showTimes {
+    _startText.stringValue = [@"On at " stringByAppendingString:[self clock:nightStart()]];
+    _endText.stringValue = [@"Off at " stringByAppendingString:[self clock:nightEnd()]];
+}
+
 - (NSString *)cutoffLabel { return [NSString stringWithFormat:@"Cut below %d Hz", (int)lround(nightCutoff())]; }
 - (void)restart:(id)sender { [_engine restart]; }
 
@@ -1135,7 +1433,10 @@ static double glassTint(void) {
     [_item.button performClick:nil];
 }
 
-- (void)menuDidClose:(NSMenu *)menu { _item.menu = nil; }
+- (void)menuDidClose:(NSMenu *)menu {
+    _item.menu = nil;
+    if (_scheduleEdited) [self applyScheduleNow];
+}
 
 - (void)buildMenu {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -1156,6 +1457,20 @@ static double glassTint(void) {
     _cutoffSlider = [self sliderFrom:0 action:@selector(slideCutoff:) centred:NO];
     _cutoffText = [NSTextField labelWithString:@"Cut below 120 Hz"];
     _cutoffRow = [self addSlider:_cutoffSlider label:_cutoffText to:m];
+    _scheduleItem = [self add:@"Night Mode Schedule (Inactive)" action:NULL to:m];
+    NSMenu *scheduleMenu = [NSMenu new];
+    scheduleMenu.autoenablesItems = NO;
+    _schedule = [self addRow:@"Turn On and Off by Itself" action:@selector(toggleSchedule:) to:scheduleMenu];
+    _startSlider = [self sliderFrom:0 action:@selector(slideTime:) centred:NO];
+    _startText = [NSTextField labelWithString:@"On at"];
+    [self addSlider:_startSlider label:_startText to:scheduleMenu];
+    _endSlider = [self sliderFrom:0 action:@selector(slideTime:) centred:NO];
+    _endText = [NSTextField labelWithString:@"Off at"];
+    [self addSlider:_endSlider label:_endText to:scheduleMenu];
+    _scheduleItem.submenu = scheduleMenu;
+    _blackItem = [self add:@"Black Screen (Inactive)" action:NULL to:m];
+    _blackItem.submenu = [NSMenu new];
+    _blackItem.submenu.autoenablesItems = NO;
     [m addItem:NSMenuItem.separatorItem];
     _permission = [self add:@"No sound? Allow System Audio Recording…" action:@selector(openAudioPrivacy:) to:m];
     _keysBusy = [self add:@"Another app is using the volume keys" action:NULL to:m];
@@ -1182,10 +1497,11 @@ static double glassTint(void) {
     [self refresh];                            // first, so hidden items don't widen the menu
     [self fitRows:m];
     [self fitRows:_quickMenu];
+    [self fitRows:scheduleMenu];
     [self fitRows:positionMenu];
 }
 
-- (void)menuWillOpen:(NSMenu *)menu { [self refresh]; [self updateKeys]; }
+- (void)menuWillOpen:(NSMenu *)menu { if (menu == _menu) [self listDisplays]; [self refresh]; [self updateKeys]; }
 
 // The menu bar icon. With Night Mode on, a small moon takes the place of the sound waves.
 - (NSImage *)iconMuted:(BOOL)muted night:(BOOL)night {
@@ -1228,6 +1544,16 @@ static double glassTint(void) {
     _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];
     _cutoffSlider.doubleValue = _quickCutoffSlider.doubleValue =
         log(nightCutoff() / kCutoffLow) / log(kCutoffHigh / kCutoffLow);
+    BOOL scheduled = [NSUserDefaults.standardUserDefaults boolForKey:@"nightSchedule"];
+    _schedule.on = scheduled;
+    _scheduleItem.title = scheduled ? @"Night Mode Schedule (Active)" : @"Night Mode Schedule (Inactive)";
+    _startSlider.enabled = _endSlider.enabled = scheduled;
+    _startText.textColor = _endText.textColor = scheduled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _startSlider.doubleValue = ((nightStart() + 720) % 1440) / 30 / 47.0;
+    _endSlider.doubleValue = ((nightEnd() + 720) % 1440) / 30 / 47.0;
+    [self showTimes];
+    _blackItem.title = _black.active ? @"Black Screen (Active)" : @"Black Screen (Inactive)";
+    for (MenuRow *row in _blackRows) row.on = [_black covers:(CGDirectDisplayID)row.number];
     _balanceSlider.enabled = on;
     _balanceSlider.floatValue = _balance;
     _balanceText.stringValue = _balance == 0 ? @"Balance: Centre" :

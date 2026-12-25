@@ -1,12 +1,12 @@
 # HDMI Volume for Mac
 
-Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, and a night mode that cuts bass.
+Control HDMI, DisplayPort and TV volume on a Mac with your keyboard's volume keys and a menu bar slider. It also has mute, left/right balance, a night mode that cuts bass, and a black screen for when you only want the sound.
 
 When a Mac plays sound through a TV or monitor, macOS often greys out the volume slider and the volume keys stop working. This small menu bar app brings them back by adjusting the sound in software, as Windows and Linux do. It needs macOS 14.2 or later and installs no drivers.
 
 <img src="docs/volume-bar.png" width="343" alt="On-screen HDMI volume bar on a Mac">
 
-<img src="docs/menu.png" width="500" alt="HDMI Volume menu on a Mac, with volume, balance and Night Mode sliders for a Samsung TV">
+<img src="docs/menu.png" width="522" alt="HDMI Volume menu on a Mac, with volume, balance and Night Mode sliders and the Night Mode schedule">
 
 It helps if:
 
@@ -38,8 +38,13 @@ The volume keys need no permission.
 - **Click** the menu bar icon for the full menu, or **right-click** for just the volume and Night Mode. **Option-click** switches Night Mode on or off with the cutoff you last chose.
 - Volume keys move in 16 steps. Hold Shift+Option for quarter steps.
 - **Night Mode** cuts bass, the part that travels through walls. Turn it on to show a slider for the cutoff, from 40 to 300 Hz. It starts at 120 Hz. While it's on, the menu bar icon shows a small moon. Well above the cutoff, the sound is unchanged.
+- **Night Mode Schedule** switches Night Mode on and off at times you choose. If you switch it by hand, that lasts until the next scheduled time.
+- **Black Screen** turns a display black while its sound keeps playing, for a TV that only has to be on to pass the audio along. On an OLED, black pixels are off, so it reduces the risk of burn-in. Choose the display from the list; the one playing the sound comes first. Your other displays keep working, so extend the desktop rather than mirroring it. Click the black display to bring it back. If every display is black, any key works too. Displays won't go to sleep by themselves while one is black. If you put the Mac to sleep, the picture returns when it wakes.
 - **Hide macOS Volume Bar** stops macOS showing its own bar as well. It only applies while the app is controlling a display; other outputs work as usual.
-- Choose where the on-screen bar appears under **Volume Bar Position** in the menu.
+- Choose where the on-screen bar appears under **Volume Bar Position** in the menu:
+
+  <img src="docs/bar-position.png" width="513" alt="Volume Bar Position submenu with six places to choose from">
+
 - Each display remembers its own level. A new display starts at 50%.
 - The Balance slider shifts sound left or right by turning the other side down. It snaps to the centre and is saved for each display. In surround it moves the front, side and back pairs, and leaves the centre and subwoofer alone.
 - The app only acts when the current output is HDMI or DisplayPort and has no volume control of its own. Other outputs, such as a USB DAC, are left alone.
@@ -58,6 +63,11 @@ Not audibly. It doesn't resample or compress. At 100%, with the balance centred 
 
 **Can it cut the bass at night?**
 Yes. Option-click the menu bar icon to switch Night Mode on, and again to switch it off. It lowers bass only; it doesn't even out loud and quiet scenes.
+
+**Can I use a TV for sound only, with the picture off?**
+Yes. Open **Black Screen** in the menu and choose the TV. It stays on and keeps playing, and you can carry on working on another display. An OLED or mini-LED TV goes fully or almost fully dark; an ordinary LCD may still glow a little.
+
+<img src="docs/black-screen.png" width="565" alt="Black Screen submenu listing the TV that is playing audio">
 
 **Does it work with a USB DAC?**
 It leaves USB audio devices alone. A DAC connected through the TV is controlled, because the Mac sees the TV as the output.
