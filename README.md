@@ -69,6 +69,12 @@ Yes. Open **Black Screen** in the menu and choose the TV. It stays on and keeps 
 
 <img src="docs/black-screen.png" width="565" alt="Black Screen submenu listing the TV that is playing audio">
 
+**Does it affect other devices on the same TV?**
+No. It only changes sound from the Mac, so volume, balance and Night Mode don't apply to a game console, streaming box or anything else plugged into the TV. Other devices may sound louder, so turn your speakers down before you switch over.
+
+**Why is there a purple dot in my menu bar?**
+macOS shows it whenever an app reads the system's sound, which HDMI Volume has to do to turn it down. Nothing is recorded, saved or sent. To see which app the dot is for, open Control Center.
+
 **Does it work with a USB DAC?**
 It leaves USB audio devices alone. A DAC connected through the TV is controlled, because the Mac sees the TV as the output.
 
