@@ -270,4 +270,119 @@ static inline float hv_render(const HVChannel *in, uint32_t nIn, const HVChannel
     hv_level(level, out, nOut, gain, target, k, levelTarget, amount);
     return peak;
 }
+
+// Sound delay: holds the last moments of sound and plays them later. The memory is set aside by the caller.
+typedef struct {
+    float *ring, *room;             // the held sound, and the delayed copy handed on, both one channel after another
+    uint32_t size, roomFrames, channels;
+    uint32_t pos, heard;            // where the next sample goes, and how many there have been, up to a point
+    uint32_t from, to, fade, fadeLength;
+} HVDelay;
+
+static inline void hv_delay_setup(HVDelay *d, float *ring, uint32_t size, float *room, uint32_t roomFrames, uint32_t channels, double rate) {
+    HVDelay fresh = { .ring = ring, .room = room, .size = size, .roomFrames = roomFrames, .channels = channels,
+                      .fadeLength = (uint32_t)(rate * 0.03) + 1 };
+    fresh.fade = fresh.fadeLength;
+    *d = fresh;
+}
+
+// The sound of some frames ago: silence before the beginning, then a quick fade in. Sound from right now needs neither.
+static inline float hv_held(const HVDelay *d, uint32_t channel, uint32_t ago) {
+    if (ago >= d->heard) return 0;
+    float x = d->ring[(size_t)channel * d->size + (ago <= d->pos ? d->pos - ago : d->pos + d->size - ago)];
+    uint32_t age = d->heard - ago;
+    return ago && age < d->fadeLength ? x * (float)age / (float)d->fadeLength : x;
+}
+
+// Fills `out` with the sound of `delay` frames ago and returns 1. Returns 0 if there's nothing to do, so the
+// original can be used untouched. A new delay fades in over 30 ms, so that changing it doesn't click.
+static inline int hv_delay(HVDelay *d, const HVChannel *in, uint32_t n, HVChannel *out, uint32_t delay) {
+    if (!d->ring || !d->room || !n || n > d->channels) return 0;
+    uint32_t frames = in[0].frames;
+    for (uint32_t c = 1; c < n; c++) if (in[c].frames != frames) return 0;
+    if (frames > d->roomFrames) return 0;
+    if (delay >= d->size) delay = d->size - 1;
+    if (!delay && !d->to && d->fade >= d->fadeLength) { d->heard = 0; return 0; }
+    for (uint32_t c = 0; c < n; c++) out[c] = (HVChannel){ d->room + (size_t)c * d->roomFrames, 1, frames };
+    for (uint32_t i = 0; i < frames; i++) {
+        for (uint32_t c = 0; c < n; c++) d->ring[(size_t)c * d->size + d->pos] = in[c].data[(size_t)i * in[c].stride];
+        if (d->heard < d->size + d->fadeLength) d->heard++;
+        if (d->fade >= d->fadeLength && delay != d->to) { d->from = d->to; d->to = delay; d->fade = 0; }
+        if (d->fade < d->fadeLength) {
+            float t = (float)d->fade++ / (float)d->fadeLength;
+            for (uint32_t c = 0; c < n; c++) out[c].data[i] = hv_held(d, c, d->to) * t + hv_held(d, c, d->from) * (1 - t);
+        } else {
+            for (uint32_t c = 0; c < n; c++) out[c].data[i] = hv_held(d, c, d->to);
+        }
+        if (++d->pos == d->size) d->pos = 0;
+    }
+    return 1;
+}
+
+// Two outputs at once. Night Mode and Even Out Volume are worked out once, then each output gets its own delay and level.
+enum { HV_SAME, HV_LEFT_RIGHT, HV_RIGHT_LEFT, HV_MODES };  // what goes to the first output and to the second
+
+typedef struct {
+    float *room, *fold;             // the finished sound, and a stereo version of surround sound
+    uint32_t roomFrames, channels;
+    HVDelay delay[2];
+    float gain[2][HV_SIDES];
+    int mode;
+    HVNight plain;                  // stays off: the filter has been applied by then
+} HVPair;
+
+// The usual stereo version of surround sound, for the order L R C LFE Ls Rs Lb Rb. Turned down so it can't clip.
+static inline void hv_fold(const HVChannel *in, uint32_t n, float *left, float *right) {
+    const float half = 0.70710678f;
+    float scale = 1 / (1 + half * (float)(1 + (n >= 6) + (n >= 8)));
+    for (uint32_t i = 0; i < in[0].frames; i++) {
+        float v[8] = { 0 };
+        for (uint32_t c = 0; c < n && c < 8; c++) v[c] = in[c].data[(size_t)i * in[c].stride];
+        float middle = v[2] * half;
+        left[i] = (v[0] + middle + (n >= 6 ? (v[4] + v[6]) * half : 0)) * scale;
+        right[i] = (v[1] + middle + (n >= 6 ? (v[5] + v[7]) * half : 0)) * scale;
+    }
+}
+
+// The first output has the channels up to `first`, and the second has the rest. Outputs must already be zeroed.
+static inline float hv_render_pair(HVPair *p, const HVChannel *in, uint32_t nIn, const HVChannel *out, uint32_t first, uint32_t nOut,
+                                   const float target[HV_SIDES], float level, int mode, const uint32_t delay[2], float k,
+                                   HVNight *night, float nightTarget, double cutoff, HVLevel *even, float evenTarget, double amount) {
+    if (!nIn || !p->room || !p->fold || nIn > p->channels || in[0].frames > p->roomFrames)
+        return hv_render(in, nIn, out, first, p->gain[0], target, k, night, nightTarget, cutoff, even, evenTarget, amount);
+    HVChannel done[HV_MAX_CH], later[HV_MAX_CH], stereo[2], both[2];
+    for (uint32_t c = 0; c < nIn; c++) done[c] = (HVChannel){ p->room + (size_t)c * p->roomFrames, 1, in[c].frames };
+    float full[HV_SIDES] = { 1, 1, 1 };
+    const float one[HV_SIDES] = { 1, 1, 1 };
+    float peak = hv_render(in, nIn, done, nIn, full, one, k, night, nightTarget, cutoff, even, evenTarget, amount);
+
+    int quiet = 1;                                              // change over in silence, so that it doesn't click
+    for (int o = 0; o < 2; o++) for (int s = 0; s < HV_SIDES; s++) quiet &= p->gain[o][s] == 0;
+    int changing = mode != p->mode;
+    if (changing && quiet) { p->mode = mode; changing = 0; }
+
+    for (int o = 0; o < 2; o++) {
+        const HVChannel *to = o ? out + first : out, *from = hv_delay(&p->delay[o], done, nIn, later, delay[o]) ? later : done;
+        uint32_t nTo = o ? nOut - first : first, n = nIn;
+        float t[HV_SIDES];
+        for (int s = 0; s < HV_SIDES; s++) t[s] = changing ? 0 : target[s] * (o ? level : 1);
+        if (nIn > 2 && (p->mode != HV_SAME || nTo < nIn)) {
+            float *l = p->fold + (size_t)o * 2 * p->roomFrames, *r = l + p->roomFrames;
+            hv_fold(from, nIn, l, r);
+            stereo[0] = (HVChannel){ l, 1, from[0].frames };
+            stereo[1] = (HVChannel){ r, 1, from[0].frames };
+            from = stereo;
+            n = 2;
+        }
+        if (p->mode != HV_SAME) {                               // one side of the sound, from every speaker there
+            int side = o ^ (p->mode == HV_RIGHT_LEFT);
+            both[0] = both[1] = from[n > 1 ? side : 0];
+            from = both;
+            n = 2;
+            t[HV_LEFT] = t[HV_RIGHT] = t[HV_CENTRE] = t[side];
+        }
+        hv_process(from, n, to, nTo, p->gain[o], t, k, &p->plain, 0);
+    }
+    return peak;
+}
 #endif

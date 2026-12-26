@@ -11,16 +11,23 @@
 #import <CoreAudio/CATapDescription.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <os/log.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <time.h>
 #include "hv_dsp.h"
 
 #pragma mark - Audio thread
 
-static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0, gNightOn = 0, gCutoff = 120, gEvenOn = 0, gEvenAmount = 0.5f;
+static _Atomic float gTarget = 0, gBalance = 0, gPeak = 0, gNightOn = 0, gCutoff = 120, gEvenOn = 0, gEvenAmount = 0.5f, gDelay = 0,
+                     gSecondLevel = 0, gSecondDelay = 0;
+static _Atomic int gSecondMode = HV_SAME;
 static _Atomic uint64_t gCallbacks = 0;
 static HVNight gNight;
 static HVLevel gLevel;
+static HVDelay gDelayLine;
+static double gRate = 48000;                         // like gGain, these change only while IO is stopped
+static HVPair gPair;
+static uint32_t gFirstChannels = 0;                  // the display's channels, when a second output follows them; otherwise 0
 static float gGain[HV_SIDES], gSmoothing = 0.004f;   // written by the engine only while IO is stopped
 
 static uint32_t channelsOf(const AudioBufferList *list, HVChannel *ch, BOOL clear) {
@@ -44,10 +51,30 @@ static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const Audio
                        const AudioTimeStamp *outTime, void *ctx) {
     HVChannel in[HV_MAX_CH], out[HV_MAX_CH];
     uint32_t nIn = channelsOf(input, in, NO), nOut = channelsOf(output, out, YES);
+    uint32_t delay = (uint32_t)(atomic_load_explicit(&gDelay, memory_order_relaxed) * gRate / 1000 + 0.5);
+    if (gFirstChannels && nOut > gFirstChannels) {
+        float both[HV_SIDES];
+        hv_targets(atomic_load_explicit(&gTarget, memory_order_relaxed), atomic_load_explicit(&gBalance, memory_order_relaxed), both);
+        uint32_t delays[2] = { delay, (uint32_t)(atomic_load_explicit(&gSecondDelay, memory_order_relaxed) * gRate / 1000 + 0.5) };
+        float heard = hv_render_pair(&gPair, in, nIn, out, gFirstChannels, nOut, both,
+                                     atomic_load_explicit(&gSecondLevel, memory_order_relaxed),
+                                     atomic_load_explicit(&gSecondMode, memory_order_relaxed), delays, gSmoothing, &gNight,
+                                     atomic_load_explicit(&gNightOn, memory_order_relaxed),
+                                     atomic_load_explicit(&gCutoff, memory_order_relaxed), &gLevel,
+                                     atomic_load_explicit(&gEvenOn, memory_order_relaxed),
+                                     atomic_load_explicit(&gEvenAmount, memory_order_relaxed));
+        if (heard > atomic_load_explicit(&gPeak, memory_order_relaxed))
+            atomic_store_explicit(&gPeak, heard, memory_order_relaxed);
+        atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
+        return noErr;
+    }
+    // Delayed before the volume is applied, so that the volume keys still act at once.
+    HVChannel later[HV_MAX_CH];
+    const HVChannel *source = hv_delay(&gDelayLine, in, nIn, later, delay) ? later : in;
     float target[HV_SIDES];
     hv_targets(atomic_load_explicit(&gTarget, memory_order_relaxed),
                atomic_load_explicit(&gBalance, memory_order_relaxed), target);
-    float peak = hv_render(in, nIn, out, nOut, gGain, target, gSmoothing, &gNight,
+    float peak = hv_render(source, nIn, out, nOut, gGain, target, gSmoothing, &gNight,
                            atomic_load_explicit(&gNightOn, memory_order_relaxed),
                            atomic_load_explicit(&gCutoff, memory_order_relaxed), &gLevel,
                            atomic_load_explicit(&gEvenOn, memory_order_relaxed),
@@ -55,6 +82,16 @@ static OSStatus render(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     if (peak > atomic_load_explicit(&gPeak, memory_order_relaxed))
         atomic_store_explicit(&gPeak, peak, memory_order_relaxed);
     atomic_fetch_add_explicit(&gCallbacks, 1, memory_order_relaxed);
+    return noErr;
+}
+
+static _Atomic uint64_t gHoldCalls = 0;
+static OSStatus playSilence(AudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *input,
+                            const AudioTimeStamp *inTime, AudioBufferList *output,
+                            const AudioTimeStamp *outTime, void *ctx) {
+    HVChannel out[HV_MAX_CH];
+    channelsOf(output, out, YES);
+    atomic_fetch_add_explicit(&gHoldCalls, 1, memory_order_relaxed);
     return noErr;
 }
 
@@ -68,6 +105,39 @@ static float savedLevel(NSString *uid) {
 static float savedBalance(NSString *uid) {
     NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"balances"][uid];
     return n ? fminf(1, fmaxf(-1, n.floatValue)) : 0;
+}
+
+static const float kMostDelay = 300;                         // milliseconds
+
+static float savedDelay(NSString *uid) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"delays"][uid];
+    return [n isKindOfClass:NSNumber.class] ? fminf(kMostDelay, fmaxf(0, n.floatValue)) : 0;
+}
+
+// The other output that plays along with a display, and how.
+static NSString *savedSecond(NSString *uid) {
+    NSString *s = uid ? [NSUserDefaults.standardUserDefaults dictionaryForKey:@"seconds"][uid] : nil;
+    return [s isKindOfClass:NSString.class] && s.length ? s : nil;
+}
+static void saveSecond(NSString *display, NSString *uid) { // nil for none
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [([d dictionaryForKey:@"seconds"] ?: @{}) mutableCopy], *last = [([d dictionaryForKey:@"lastSeconds"] ?: @{}) mutableCopy];
+    all[display] = uid;
+    if (uid) last[display] = uid;                          // so that the schedule knows what to bring back
+    [d setObject:all forKey:@"seconds"];
+    [d setObject:last forKey:@"lastSeconds"];
+}
+static NSString *lastSecond(NSString *display) {
+    NSString *s = display ? [NSUserDefaults.standardUserDefaults dictionaryForKey:@"lastSeconds"][display] : nil;
+    return [s isKindOfClass:NSString.class] && s.length ? s : savedSecond(display);
+}
+static float savedSecondLevel(NSString *uid) {
+    NSNumber *n = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"secondLevels"][uid];
+    return [n isKindOfClass:NSNumber.class] ? fminf(1, fmaxf(0, n.floatValue)) : 0.5f;     // start low: it may be headphones
+}
+static int secondMode(void) {
+    NSInteger m = [NSUserDefaults.standardUserDefaults integerForKey:@"secondMode"];
+    return m > 0 && m < HV_MODES ? (int)m : HV_SAME;
 }
 
 static float nightMode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"nightMode"] ? 1 : 0; }
@@ -93,6 +163,9 @@ static int scheduleTime(NSString *key, int fallback) {
 }
 static int nightStart(void) { return scheduleTime(@"nightStart", 22 * 60); }
 static int nightEnd(void) { return scheduleTime(@"nightEnd", 7 * 60); }
+// The second output plays by day to begin with: from when Night Mode ends to when it starts.
+static int secondStart(void) { return scheduleTime(@"secondStart", nightEnd()); }
+static int secondEnd(void) { return scheduleTime(@"secondEnd", nightStart()); }
 
 // SCHEDULE-BEGIN
 // The last time the clock showed this many minutes after midnight.
@@ -129,6 +202,10 @@ static void saveSetting(NSString *key, NSString *uid, float value) {
 
 #pragma mark - Core Audio helpers
 
+static void note(NSString *text) {   // see README, Troubleshooting
+    os_log(OS_LOG_DEFAULT, "HDMI Volume: %{public}@", text);
+}
+
 static AudioObjectPropertyAddress addr(AudioObjectPropertySelector s, AudioObjectPropertyScope scope) {
     return (AudioObjectPropertyAddress){ s, scope, kAudioObjectPropertyElementMain };
 }
@@ -162,6 +239,106 @@ static BOOL hasHardwareVolume(AudioObjectID dev) {
     return NO;
 }
 
+static uint32_t channelCount(AudioObjectID dev, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress a = addr(kAudioDevicePropertyStreamConfiguration, scope);
+    UInt32 size = 0, n = 0;
+    if (AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) || !size) return 0;
+    AudioBufferList *list = calloc(1, size);
+    if (list && !AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, list))
+        for (UInt32 b = 0; b < list->mNumberBuffers; b++) n += list->mBuffers[b].mNumberChannels;
+    free(list);
+    return n;
+}
+
+// Whether a device can play along: real outputs only. One with a microphone is left out, because joining it would
+// open the microphone too. AirPlay is left out because it runs about two seconds behind.
+static BOOL canPlayAlong(AudioObjectID dev) {
+    UInt32 t = 0, hidden = 0;
+    readProp(dev, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, &t, sizeof t);
+    readProp(dev, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, &hidden, sizeof hidden);
+    return !hidden && t != kAudioDeviceTransportTypeAggregate && t != kAudioDeviceTransportTypeAutoAggregate &&
+           t != kAudioDeviceTransportTypeVirtual && t != kAudioDeviceTransportTypeAirPlay &&
+           channelCount(dev, kAudioObjectPropertyScopeOutput) && !channelCount(dev, kAudioObjectPropertyScopeInput);
+}
+
+static NSArray<NSNumber *> *allDevices(void) {
+    AudioObjectPropertyAddress a = addr(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) || !size) return @[];
+    AudioObjectID *list = calloc(1, size);
+    NSMutableArray<NSNumber *> *all = [NSMutableArray new];
+    if (list && !AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, list))
+        for (UInt32 i = 0; i < size / sizeof list[0]; i++) [all addObject:@(list[i])];
+    free(list);
+    return all;
+}
+
+static AudioObjectID deviceWithUID(NSString *uid) {
+    if (uid) for (NSNumber *n in allDevices())
+        if ([readString(n.unsignedIntValue, kAudioDevicePropertyDeviceUID) isEqualToString:uid]) return n.unsignedIntValue;
+    return kAudioObjectUnknown;
+}
+
+static double sampleRate(AudioObjectID dev) {
+    Float64 rate = 0;
+    readProp(dev, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &rate, sizeof rate);
+    return rate;
+}
+
+// The change is made in the background, so wait for it, but not for long. Not for the main thread.
+static BOOL setSampleRate(AudioObjectID dev, double rate) {
+    if (sampleRate(dev) == rate) return YES;
+    AudioObjectPropertyAddress a = addr(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal);
+    Float64 wanted = rate;
+    if (AudioObjectSetPropertyData(dev, &a, 0, NULL, sizeof wanted, &wanted)) return NO;
+    for (int i = 0; i < 40 && sampleRate(dev) != rate; i++) usleep(25000);
+    return sampleRate(dev) == rate;
+}
+
+// What actually goes down the cable: sample rate and bit depth together.
+static AudioObjectID outputStream(AudioObjectID dev) {
+    AudioObjectPropertyAddress a = addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+    AudioObjectID streams[16] = { kAudioObjectUnknown };
+    UInt32 size = sizeof streams;
+    return AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, streams) || !size ? kAudioObjectUnknown : streams[0];
+}
+
+static BOOL readCableFormat(AudioObjectID dev, AudioStreamBasicDescription *f) {
+    AudioObjectID stream = outputStream(dev);
+    return stream && !readProp(stream, kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, f, sizeof *f);
+}
+
+static void setCableFormat(AudioObjectID dev, const AudioStreamBasicDescription *f) {
+    AudioObjectID stream = outputStream(dev);
+    AudioObjectPropertyAddress a = addr(kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal);
+    if (stream) AudioObjectSetPropertyData(stream, &a, 0, NULL, sizeof *f, f);
+}
+
+// macOS may drop to 16 bits when it changes the sample rate, so ask for the most the device has at this one.
+static void useMostBits(AudioObjectID dev) {
+    AudioStreamBasicDescription now = {0}, best = {0};
+    AudioObjectID stream = outputStream(dev);
+    AudioObjectPropertyAddress a = addr(kAudioStreamPropertyAvailablePhysicalFormats, kAudioObjectPropertyScopeGlobal);
+    UInt32 size = 0;
+    if (!stream || !readCableFormat(dev, &now) || AudioObjectGetPropertyDataSize(stream, &a, 0, NULL, &size) || !size) return;
+    AudioStreamRangedDescription *all = calloc(1, size);
+    if (all && !AudioObjectGetPropertyData(stream, &a, 0, NULL, &size, all)) {
+        best = now;
+        for (UInt32 i = 0; i < size / sizeof all[0]; i++) {
+            AudioStreamBasicDescription f = all[i].mFormat;
+            if (f.mFormatID != kAudioFormatLinearPCM || (f.mFormatFlags & kAudioFormatFlagIsNonMixable) ||
+                f.mSampleRate != now.mSampleRate || f.mChannelsPerFrame != now.mChannelsPerFrame) continue;
+            if (f.mBitsPerChannel > best.mBitsPerChannel) best = f;
+        }
+        if (best.mBitsPerChannel > now.mBitsPerChannel) {
+            setCableFormat(dev, &best);
+            for (int i = 0; i < 40 && readCableFormat(dev, &now) && now.mBitsPerChannel != best.mBitsPerChannel; i++) usleep(25000);
+        }
+    }
+    free(all);
+    if (readCableFormat(dev, &now)) note([NSString stringWithFormat:@"second output: %g kHz, %u bits", now.mSampleRate / 1000, now.mBitsPerChannel]);
+}
+
 // Is another app sending sound to this device right now?
 static BOOL othersPlaying(AudioObjectID dev, AudioObjectID me) {
     UInt32 running = 0;
@@ -181,10 +358,6 @@ static BOOL othersPlaying(AudioObjectID dev, AudioObjectID me) {
         for (UInt32 j = 0; j < n / sizeof devs[0]; j++) if (devs[j] == dev) return YES;
     }
     return NO;
-}
-
-static void note(NSString *text) {   // see README, Troubleshooting
-    os_log(OS_LOG_DEFAULT, "HDMI Volume: %{public}@", text);
 }
 
 static BOOL isDisplay(AudioObjectID dev) {
@@ -221,8 +394,10 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 @property (nonatomic, copy) void (^onChange)(NSString *uid, NSString *name, NSString *problem);
 @property (nonatomic, copy) void (^onSilence)(BOOL suspicious);
 @property (nonatomic, copy) float (^gainForDevice)(NSString *uid);
+@property (nonatomic, copy) void (^onSecond)(NSString *name, NSString *problem);
 - (void)begin;
 - (void)restart;
+- (void)secondChanged;
 - (void)willSleep;
 - (void)didWake;
 - (void)displayDidWake;
@@ -239,6 +414,14 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     int _failures, _silentTicks;
     BOOL _heardAudio, _suspicious, _asleep;
     int _asleepTicks, _stalledTicks, _repairs, _wakeTicks;
+    AudioObjectID _holdTap, _holdAggregate;                // keep the display silent during a change
+    AudioDeviceIOProcID _holdProc;
+    // The second output, if there is one.
+    AudioObjectID _second;
+    NSString *_secondUID, *_refusedUID, *_secondProblem;   // refused: it didn't work, so don't keep trying
+    AudioStreamBasicDescription _secondOldFormat;          // to put back afterwards
+    int _rateFights;
+    AudioObjectPropertyListenerBlock _rateListener;
 }
 
 - (instancetype)init {
@@ -267,7 +450,16 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 }
 
 - (void)restart {
-    dispatch_async(_queue, ^{ self->_failures = 0; [self stop]; [self evaluate]; });
+    dispatch_async(_queue, ^{
+        self->_failures = self->_rateFights = 0;
+        self->_refusedUID = self->_secondProblem = nil;
+        [self quietly:^{ [self stop]; [self evaluate]; }];
+    });
+}
+
+// A different second output was chosen, or none.
+- (void)secondChanged {
+    dispatch_async(_queue, ^{ self->_refusedUID = self->_secondProblem = nil; self->_failures = self->_rateFights = 0; [self evaluate]; });
 }
 
 // Let go before sleep: a tap kept across it can come back dead yet still mute every app.
@@ -307,7 +499,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 
 - (void)shutdown {   // waits briefly; process exit releases the tap anyway
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(_queue, ^{ [self stop]; dispatch_semaphore_signal(done); });
+    dispatch_async(_queue, ^{ [self stop]; [self releaseSecond]; dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
 }
 
@@ -325,17 +517,100 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
         if (_proc) note(@"output moved away from the display");
         _repairs = 0;
         [self stop];
+        [self releaseSecond];
         [self report:nil name:dev ? readString(dev, kAudioObjectPropertyName) : nil problem:nil];
         return;
     }
-    if (_proc && dev == _device) {
+    // The second output, if it's connected and has worked so far.
+    NSString *wanted = savedSecond(readString(dev, kAudioDevicePropertyDeviceUID));
+    AudioObjectID second = deviceWithUID(wanted);
+    if (second == kAudioObjectUnknown && [wanted isEqualToString:_refusedUID])
+        _refusedUID = _secondProblem = nil;                // unplugged: try again next time
+    if (second == dev || second == kAudioObjectUnknown || [wanted isEqualToString:_refusedUID] || !canPlayAlong(second)) {
+        second = kAudioObjectUnknown;
+        wanted = nil;
+    }
+    BOOL sameSecond = second == _second && (!second || sampleRate(second) == _format.mSampleRate);
+    if (_proc && second && second == _second && !sameSecond && ++_rateFights > 3) {
+        [self refuse:wanted because:@"Another app keeps changing its sample rate"];
+        [self evaluate];
+        return;
+    }
+    if (_proc && dev == _device && sameSecond) {
         AudioStreamBasicDescription f = {0};
         readProp(dev, kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput, &f, sizeof f);
         if (f.mSampleRate == _format.mSampleRate && f.mChannelsPerFrame == _format.mChannelsPerFrame) return;
     }
+    [self quietly:^{ [self rebuild:dev with:second called:wanted]; }];
+}
+
+// Letting go of the display, even to take it straight back, lets sound through at full volume for a moment. So something
+// else holds it meanwhile: another tap, read by a player that only plays silence. A tap that nobody reads isn't enough.
+- (void)quietly:(void (^)(void))work {
+    BOOL held = _proc && [self hold];
+    if (held) {
+        atomic_store(&gTarget, 0);                         // fade out first
+        usleep(60000);
+    }
+    uint64_t before = atomic_load(&gCallbacks);
+    work();
+    if (!held) return;
+    for (int i = 0; i < 100 && _proc && atomic_load(&gCallbacks) < before + 4; i++) usleep(10000);     // until the new one is running
+    [self letGo];
+}
+
+- (BOOL)hold {
+    NSString *uid = readString(_device, kAudioDevicePropertyDeviceUID);
+    if (!uid) return NO;
+    CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:@[ @(_me) ] andDeviceUID:uid withStream:0];
+    desc.name = @"HDMI Volume changeover";
+    desc.privateTap = YES;
+    desc.muteBehavior = CATapMutedWhenTapped;
+    NSDictionary *config = @{
+        @kAudioAggregateDeviceNameKey: @"HDMI Volume changeover",
+        @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceIsStackedKey: @NO,
+        @kAudioAggregateDeviceMainSubDeviceKey: uid,
+        @kAudioAggregateDeviceSubDeviceListKey: @[ @{ @kAudioSubDeviceUIDKey: uid } ],
+        @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: desc.UUID.UUIDString } ],
+        @kAudioAggregateDeviceTapAutoStartKey: @YES,
+    };
+    atomic_store(&gHoldCalls, 0);
+    if (AudioHardwareCreateProcessTap(desc, &_holdTap) ||
+        AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &_holdAggregate) ||
+        AudioDeviceCreateIOProcID(_holdAggregate, playSilence, NULL, &_holdProc) ||
+        AudioDeviceStart(_holdAggregate, _holdProc)) {
+        note(@"couldn't hold the display silent");
+        [self letGo];
+        return NO;
+    }
+    for (int i = 0; i < 100 && atomic_load(&gHoldCalls) < 4; i++) usleep(10000);
+    note([NSString stringWithFormat:@"holding the display silent, running %d", atomic_load(&gHoldCalls) >= 4]);
+    return YES;
+}
+
+- (void)letGo {
+    if (_holdProc) {
+        AudioDeviceStop(_holdAggregate, _holdProc);
+        AudioDeviceDestroyIOProcID(_holdAggregate, _holdProc);
+        _holdProc = NULL;
+    }
+    if (_holdAggregate) { AudioHardwareDestroyAggregateDevice(_holdAggregate); _holdAggregate = 0; }
+    if (_holdTap) { AudioHardwareDestroyProcessTap(_holdTap); _holdTap = 0; }
+}
+
+- (void)rebuild:(AudioObjectID)dev with:(AudioObjectID)second called:(NSString *)wanted {
     [self stop];
     NSString *name = readString(dev, kAudioObjectPropertyName) ?: @"Display";
-    NSString *problem = [self start:dev];
+    if (second != _second && ![wanted isEqualToString:_secondUID]) [self releaseSecond];
+    NSString *problem = [self start:dev with:second];
+    if (problem && second) {                               // the display matters more, so carry on without the other one
+        [self stop];
+        [self refuse:wanted because:problem];
+        [self releaseSecond];
+        problem = [self start:dev with:kAudioObjectUnknown];
+    }
     note(problem ? [NSString stringWithFormat:@"%@: %@", name, problem] : [@"controlling " stringByAppendingString:name]);
     if (problem) {
         [self stop];
@@ -349,11 +624,31 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
 }
 
 - (void)report:(NSString *)uid name:(NSString *)name problem:(NSString *)problem {
-    dispatch_async(dispatch_get_main_queue(), ^{ if (self.onChange) self.onChange(uid, name, problem); });
+    NSString *second = _second ? readString(_second, kAudioObjectPropertyName) ?: @"Second output" : nil, *trouble = _secondProblem;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.onSecond) self.onSecond(second, trouble);
+        if (self.onChange) self.onChange(uid, name, problem);
+    });
+}
+
+- (void)refuse:(NSString *)uid because:(NSString *)problem {
+    note([@"second output: " stringByAppendingString:problem]);
+    _refusedUID = uid;
+    _secondProblem = problem;
+}
+
+// Puts the second output's sample rate and bit depth back, unless something else has changed the rate since.
+- (void)releaseSecond {
+    AudioObjectID dev = deviceWithUID(_secondUID);
+    _second = kAudioObjectUnknown;
+    if (!dev) return;                                      // unplugged: remember its format for when it comes back
+    if (_secondOldFormat.mSampleRate > 0 && sampleRate(dev) == _format.mSampleRate) setCableFormat(dev, &_secondOldFormat);
+    _secondUID = nil;
+    _secondOldFormat = (AudioStreamBasicDescription){0};
 }
 
 // Returns nil on success, otherwise a message for the menu.
-- (NSString *)start:(AudioObjectID)dev {
+- (NSString *)start:(AudioObjectID)dev with:(AudioObjectID)second {
     NSString *uid = readString(dev, kAudioDevicePropertyDeviceUID);
     if (!uid) return @"The display's audio device has no identifier";
 
@@ -383,6 +678,22 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if (!isFloatPCM(&tapFormat) || !isFloatPCM(&_format))
         return @"Encoded (non-PCM) audio can't be scaled";
 
+    // Both outputs have to run at the display's sample rate. The display keeps time, and macOS keeps the other in step.
+    NSString *secondUID = second ? readString(second, kAudioDevicePropertyDeviceUID) : nil;
+    NSMutableArray *outputs = [NSMutableArray arrayWithObject:@{ @kAudioSubDeviceUIDKey: uid }];
+    if (second) {
+        AudioStreamBasicDescription old = {0};
+        readCableFormat(second, &old);
+        if (!secondUID || !setSampleRate(second, _format.mSampleRate))
+            return [NSString stringWithFormat:@"It can't play at the display's %g kHz", _format.mSampleRate / 1000];
+        if (![secondUID isEqualToString:_secondUID]) _secondOldFormat = old;
+        useMostBits(second);
+        _second = second;
+        _secondUID = secondUID;
+        [outputs addObject:@{ @kAudioSubDeviceUIDKey: secondUID, @kAudioSubDeviceDriftCompensationKey: @YES,
+                              @kAudioSubDeviceDriftCompensationQualityKey: @(kAudioSubDeviceDriftCompensationMaxQuality) }];
+    }
+
     // The tap and the output share the display's clock, so resampling isn't normally needed.
     BOOL drift = [NSUserDefaults.standardUserDefaults boolForKey:@"driftCorrection"];
     NSDictionary *config = @{
@@ -391,7 +702,7 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
         @kAudioAggregateDeviceIsPrivateKey: @YES,
         @kAudioAggregateDeviceIsStackedKey: @NO,
         @kAudioAggregateDeviceMainSubDeviceKey: uid,
-        @kAudioAggregateDeviceSubDeviceListKey: @[ @{ @kAudioSubDeviceUIDKey: uid } ],
+        @kAudioAggregateDeviceSubDeviceListKey: outputs,
         @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: desc.UUID.UUIDString,
                                                 @kAudioSubTapDriftCompensationKey: @(drift) } ],
         @kAudioAggregateDeviceTapAutoStartKey: @YES,
@@ -399,14 +710,31 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     if ((err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &_aggregate)))
         return [self fail:@"create output" code:err];
 
+    uint32_t first = channelCount(dev, kAudioObjectPropertyScopeOutput);
+    if (second) {                                          // the new device can take a moment to get all its channels
+        uint32_t all = first + channelCount(second, kAudioObjectPropertyScopeOutput);
+        for (int i = 0; i < 40 && channelCount(_aggregate, kAudioObjectPropertyScopeOutput) < all; i++) usleep(25000);
+        if (!first || channelCount(_aggregate, kAudioObjectPropertyScopeOutput) != all) return @"It couldn't be joined to the display";
+    }
+    gFirstChannels = second ? first : 0;
+
     useLargeBuffers(_aggregate, _format.mSampleRate);
 
     float gain = self.gainForDevice(uid);
     float balance = savedBalance(uid);
     atomic_store(&gTarget, gain);
     atomic_store(&gBalance, balance);
-    hv_targets(gain, balance, gGain);
+    memset(gGain, 0, sizeof gGain);                        // always fade in
     gSmoothing = hv_smoothing(_format.mSampleRate);
+    gRate = _format.mSampleRate;
+    atomic_store(&gDelay, savedDelay(uid));
+    [self makeRoomForDelay:tapFormat.mChannelsPerFrame];
+    if (second) {
+        atomic_store(&gSecondLevel, hv_gain(savedSecondLevel(secondUID)));
+        atomic_store(&gSecondDelay, savedDelay(secondUID));
+        atomic_store(&gSecondMode, secondMode());
+        [self makeRoomForPair:tapFormat.mChannelsPerFrame];
+    }
     atomic_store(&gNightOn, nightMode());
     atomic_store(&gCutoff, (float)nightCutoff());
     hv_night_setup(&gNight, _format.mSampleRate, nightCutoff(), nightMode());
@@ -425,7 +753,40 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
     _formatListener = ^(UInt32 n, const AudioObjectPropertyAddress *p) { [weak evaluateAfter:0.3]; };
     AudioObjectPropertyAddress f = addr(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput);
     AudioObjectAddPropertyListenerBlock(dev, &f, _queue, _formatListener);
+    if (second) {
+        _rateListener = ^(UInt32 n, const AudioObjectPropertyAddress *p) { [weak evaluateAfter:0.5]; };
+        AudioObjectPropertyAddress r = addr(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal);
+        AudioObjectAddPropertyListenerBlock(second, &r, _queue, _rateListener);
+    }
     return nil;
+}
+
+// Memory for the sound delay, set aside before playback because the audio thread mustn't wait for it.
+- (void)makeRoomForDelay:(uint32_t)channels {
+    static float *ring, *room;
+    free(ring);
+    free(room);
+    channels = MIN(MAX(channels, 1), HV_MAX_CH);
+    uint32_t size = (uint32_t)(gRate * kMostDelay / 1000) + 2, frames = 32768;
+    ring = calloc((size_t)size * channels, sizeof(float));
+    room = calloc((size_t)frames * channels, sizeof(float));
+    hv_delay_setup(&gDelayLine, ring, size, room, frames, channels, gRate);
+}
+
+- (void)makeRoomForPair:(uint32_t)channels {
+    static float *memory[6];
+    for (int i = 0; i < 6; i++) free(memory[i]);
+    channels = MIN(MAX(channels, 1), HV_MAX_CH);
+    uint32_t size = (uint32_t)(gRate * kMostDelay / 1000) + 2, frames = 32768;
+    memory[0] = calloc((size_t)frames * channels, sizeof(float));
+    memory[1] = calloc((size_t)frames * 4, sizeof(float));
+    gPair = (HVPair){ .room = memory[0], .fold = memory[1], .roomFrames = frames, .channels = channels, .mode = secondMode() };
+    for (int o = 0; o < 2; o++) {
+        memory[2 + o] = calloc((size_t)size * channels, sizeof(float));
+        memory[4 + o] = calloc((size_t)frames * channels, sizeof(float));
+        hv_delay_setup(&gPair.delay[o], memory[2 + o], size, memory[4 + o], frames, channels, gRate);
+    }
+    hv_night_setup(&gPair.plain, gRate, 120, 0);
 }
 
 - (NSString *)fail:(NSString *)step code:(OSStatus)err {
@@ -437,6 +798,11 @@ static BOOL isFloatPCM(const AudioStreamBasicDescription *f) {
         AudioObjectPropertyAddress f = addr(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput);
         AudioObjectRemovePropertyListenerBlock(_device, &f, _queue, _formatListener);
         _formatListener = nil;
+    }
+    if (_rateListener) {
+        AudioObjectPropertyAddress r = addr(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal);
+        AudioObjectRemovePropertyListenerBlock(_second, &r, _queue, _rateListener);
+        _rateListener = nil;
     }
     if (_proc) {
         AudioDeviceStop(_aggregate, _proc);
@@ -1096,6 +1462,19 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     NSMenuItem *_blackItem, *_scheduleItem;
     NSMutableArray<MenuRow *> *_blackRows;
     MenuRow *_schedule, *_scheduleEven;
+    NSMenuItem *_delayItem, *_secondItem, *_secondTrouble;
+    NSMutableArray<MenuRow *> *_secondRows, *_modeRows;
+    NSArray<NSString *> *_secondUIDs;                      // in the order of the rows
+    NSString *_secondName, *_secondProblem;
+    NSSlider *_secondLevelSlider, *_secondDelaySlider;
+    NSTextField *_secondLevelText, *_secondDelayText;
+    MenuRow *_secondLess, *_secondMore, *_secondSchedule;
+    NSSlider *_secondStartSlider, *_secondEndSlider;
+    NSTextField *_secondStartText, *_secondEndText;
+    BOOL _secondEdited;
+    NSSlider *_delaySlider;
+    NSTextField *_delayText;
+    MenuRow *_delayLess, *_delayMore, *_delayNone;
     NSSlider *_startSlider, *_endSlider;
     NSTextField *_startText, *_endText;
     NSTimer *_scheduleTimer;
@@ -1122,6 +1501,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
         return (s && s->_muted) ? 0 : hv_gain(savedLevel(uid));
     };
     _engine.onChange = ^(NSString *uid, NSString *name, NSString *problem) { [weak device:uid name:name problem:problem]; };
+    _engine.onSecond = ^(NSString *name, NSString *problem) { App *a = weak; if (a) { a->_secondName = name; a->_secondProblem = problem; } };
     _engine.onSilence = ^(BOOL s) { [weak silence:s]; };
     [_engine begin];
 
@@ -1129,7 +1509,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     [power addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil
                    usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black willSleep]; [a->_engine willSleep]; } }];
     [power addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
-                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black didWake]; [a->_engine didWake]; [a runSchedule]; } }];
+                   usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black didWake]; [a->_engine didWake]; [a runSchedules]; } }];
     [power addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
                    usingBlock:^(NSNotification *n) { App *a = weak; if (a) { [a->_black didWake]; [a->_engine displayDidWake]; } }];
 
@@ -1221,6 +1601,196 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     saveSetting(@"balances", _uid, _balance);
     [self apply];
 }
+// Another output that plays along. Its settings are kept under its own identifier.
+- (void)listSeconds {
+    NSMenu *menu = _secondItem.submenu;
+    [menu removeAllItems];
+    _secondRows = [NSMutableArray new];
+    _modeRows = [NSMutableArray new];
+    NSMutableArray<NSString *> *uids = [NSMutableArray new];
+    for (NSNumber *n in allDevices()) {
+        AudioObjectID dev = n.unsignedIntValue;
+        NSString *uid = readString(dev, kAudioDevicePropertyDeviceUID), *name = readString(dev, kAudioObjectPropertyName);
+        if (!uid || !name || [uid isEqualToString:_uid] || !canPlayAlong(dev)) continue;
+        MenuRow *row = [self addRow:name action:@selector(chooseSecond:) to:menu];
+        row.number = (NSInteger)uids.count;
+        [uids addObject:uid];
+        [_secondRows addObject:row];
+    }
+    _secondUIDs = uids;
+    if (!uids.count) {
+        [self add:@"No other outputs are connected" action:NULL to:menu].enabled = NO;
+        [self fitRows:menu];
+        return;
+    }
+    _secondTrouble = [self add:@"" action:NULL to:menu];
+    _secondTrouble.enabled = NO;
+    [menu addItem:NSMenuItem.separatorItem];
+    _secondLevelSlider = [self sliderFrom:0 action:@selector(slideSecondLevel:) centred:NO];
+    _secondLevelText = [NSTextField labelWithString:@"Its level: 100%"];
+    [self addSlider:_secondLevelSlider label:_secondLevelText to:menu];
+    _secondDelaySlider = [self sliderFrom:0 action:@selector(slideSecondDelay:) centred:NO];
+    _secondDelayText = [NSTextField labelWithString:@"Its delay: 300 ms"];
+    [self addSlider:_secondDelaySlider label:_secondDelayText to:menu];
+    _secondLess = [self addRow:@"1 ms Less" action:@selector(stepSecondDelay:) to:menu];
+    _secondLess.number = -1;
+    _secondMore = [self addRow:@"1 ms More" action:@selector(stepSecondDelay:) to:menu];
+    _secondMore.number = 1;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSString *names[HV_MODES] = { @"Same Sound on Both", @"Left on the Display, Right on This", @"Right on the Display, Left on This" };
+    for (NSInteger i = 0; i < HV_MODES; i++) {
+        MenuRow *row = [self addRow:names[i] action:@selector(chooseSecondMode:) to:menu];
+        row.number = i;
+        [_modeRows addObject:row];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    _secondSchedule = [self addRow:@"Join and Drop Out by Itself (From 10:00 AM)" action:@selector(toggleSecondSchedule:) to:menu];
+    _secondStartSlider = [self sliderFrom:0 action:@selector(slideSecondTime:) centred:NO];
+    _secondStartText = [NSTextField labelWithString:@"Joins at"];
+    [self addSlider:_secondStartSlider label:_secondStartText to:menu];
+    _secondEndSlider = [self sliderFrom:0 action:@selector(slideSecondTime:) centred:NO];
+    _secondEndText = [NSTextField labelWithString:@"Drops out at"];
+    [self addSlider:_secondEndSlider label:_secondEndText to:menu];
+    [self showSecond];
+    [self fitRows:menu];
+}
+
+- (void)chooseSecond:(MenuRow *)row {
+    if (!_uid || row.number >= (NSInteger)_secondUIDs.count) return;
+    NSString *uid = _secondUIDs[(NSUInteger)row.number];
+    [self playAlso:[savedSecond(_uid) isEqualToString:uid] ? nil : uid];      // choosing it again turns it off
+}
+- (void)playAlso:(NSString *)uid {
+    NSString *was = savedSecond(_uid);
+    if (!_uid || uid == was || [uid isEqualToString:was]) return;
+    saveSecond(_uid, uid);
+    _secondName = _secondProblem = nil;
+    [self showSecond];
+    [_engine secondChanged];
+}
+
+// Adds the second output and drops it again at set times. Like Night Mode's schedule, it acts once for each time,
+// so a change made by hand lasts until the next one.
+- (void)runSecondSchedule {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d boolForKey:@"secondSchedule"] || _secondEdited || !_uid) return;  // with no display in use, catch up later
+    time_t now = time(NULL);
+    int action = scheduleAction(secondStart(), secondEnd(), now, (time_t)[d doubleForKey:@"secondHandled"]);
+    if (action < 0) return;
+    [d setDouble:(double)now forKey:@"secondHandled"];
+    note(action ? @"schedule: second output on" : @"schedule: second output off");
+    [self playAlso:action ? lastSecond(_uid) : nil];
+}
+- (void)applySecondScheduleNow {
+    _secondEdited = NO;
+    [NSUserDefaults.standardUserDefaults setDouble:0 forKey:@"secondHandled"];
+    [self startSchedule];
+}
+// Whether the schedule wants the second output playing at this moment.
+- (BOOL)secondIsDue {
+    time_t now = time(NULL);
+    return lastTime(secondStart(), now) > lastTime(secondEnd(), now);
+}
+// Whether it was added or dropped by hand since, so the schedule is waiting for its next time.
+- (BOOL)secondOverridden {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"secondSchedule"] && _uid && !_secondEdited &&
+           (savedSecond(_uid) != nil) != self.secondIsDue;
+}
+- (void)toggleSecondSchedule:(id)sender {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (self.secondOverridden) { [self applySecondScheduleNow]; [self showSecond]; return; }   // one click goes back to the schedule
+    if (savedSecond(_uid)) saveSecond(_uid, savedSecond(_uid));               // chosen before the app kept a note of it
+    [d setBool:![d boolForKey:@"secondSchedule"] forKey:@"secondSchedule"];
+    [self applySecondScheduleNow];
+    [self showSecond];
+}
+- (void)slideSecondTime:(NSSlider *)s {                                       // half-hour steps from midnight to midnight
+    int minutes = (int)lround(s.doubleValue * 47) * 30;
+    BOOL start = s == _secondStartSlider;
+    if (minutes == (start ? secondEnd() : secondStart())) return;             // it can't start and end together
+    [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:start ? @"secondStart" : @"secondEnd"];
+    _secondEdited = YES;                                                      // applied when the menu closes
+    [self showSecondTimes];
+}
+- (void)showSecondTimes {
+    _secondStartText.stringValue = [@"Joins at " stringByAppendingString:[self clock:secondStart()]];
+    _secondEndText.stringValue = [@"Drops out at " stringByAppendingString:[self clock:secondEnd()]];
+}
+- (void)slideSecondLevel:(NSSlider *)s {
+    NSString *uid = savedSecond(_uid);
+    if (!uid) return;
+    saveSetting(@"secondLevels", uid, s.floatValue);
+    atomic_store(&gSecondLevel, hv_gain(savedSecondLevel(uid)));
+    [self showSecondLabels];                               // leaves the knob under the pointer
+}
+- (void)setSecondDelay:(float)ms {
+    NSString *uid = savedSecond(_uid);
+    if (!uid) return;
+    saveSetting(@"delays", uid, roundf(fminf(kMostDelay, fmaxf(0, ms))));
+    atomic_store(&gSecondDelay, savedDelay(uid));
+    [self showSecondLabels];
+}
+- (void)slideSecondDelay:(NSSlider *)s { [self setSecondDelay:s.floatValue * kMostDelay]; }
+- (void)stepSecondDelay:(MenuRow *)row { [self setSecondDelay:savedDelay(savedSecond(_uid)) + row.number]; [self showSecond]; }
+- (void)chooseSecondMode:(MenuRow *)row {
+    [NSUserDefaults.standardUserDefaults setInteger:row.number forKey:@"secondMode"];
+    atomic_store(&gSecondMode, secondMode());
+    [self showSecond];
+}
+
+- (void)showSecondLabels {
+    NSString *uid = savedSecond(_uid);
+    _secondLevelText.stringValue = [NSString stringWithFormat:@"Its level: %d%%", (int)lroundf(savedSecondLevel(uid) * 100)];
+    int ms = uid ? (int)savedDelay(uid) : 0;
+    _secondDelayText.stringValue = ms ? [NSString stringWithFormat:@"Its delay: %d ms", ms] : @"Its delay: none";
+    _secondLess.enabled = uid && ms > 0;
+    _secondMore.enabled = uid && ms < kMostDelay;
+}
+- (void)showSecond {
+    NSString *uid = savedSecond(_uid);
+    _secondItem.enabled = _uid != nil;
+    BOOL scheduled = [NSUserDefaults.standardUserDefaults boolForKey:@"secondSchedule"] && lastSecond(_uid);
+    _secondItem.title = !uid && scheduled ? [NSString stringWithFormat:@"Also Play On (From %@)", [self clock:secondStart()]] :
+        !uid ? @"Also Play On (Off)" : _secondName ? [NSString stringWithFormat:@"Also Play On (%@)", _secondName] :
+        _secondProblem ? @"Also Play On (Not Working)" : @"Also Play On (Not Connected)";
+    if (!_secondRows.count) return;
+    _secondTrouble.title = _secondProblem ?: @"";
+    _secondTrouble.hidden = !_secondProblem;
+    for (MenuRow *row in _secondRows) row.on = [_secondUIDs[(NSUInteger)row.number] isEqualToString:uid];
+    for (MenuRow *row in _modeRows) { row.on = uid && row.number == secondMode(); row.enabled = uid != nil; }
+    _secondLevelSlider.enabled = _secondDelaySlider.enabled = uid != nil;
+    _secondLevelText.textColor = _secondDelayText.textColor = uid ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _secondSchedule.enabled = lastSecond(_uid) != nil;     // it needs to know which one
+    BOOL waiting = scheduled && self.secondOverridden;
+    _secondSchedule.on = scheduled && !waiting;
+    _secondSchedule.title = !waiting ? @"Join and Drop Out by Itself" : [NSString stringWithFormat:@"Join and Drop Out by Itself (From %@)",
+        [self clock:self.secondIsDue ? secondEnd() : secondStart()]];
+    _secondStartSlider.enabled = _secondEndSlider.enabled = scheduled;
+    _secondStartText.textColor = _secondEndText.textColor = scheduled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _secondStartSlider.doubleValue = secondStart() / 30 / 47.0;
+    _secondEndSlider.doubleValue = secondEnd() / 30 / 47.0;
+    [self showSecondTimes];
+    _secondLevelSlider.floatValue = savedSecondLevel(uid);
+    _secondDelaySlider.floatValue = uid ? savedDelay(uid) / kMostDelay : 0;
+    [self showSecondLabels];
+}
+
+- (float)delay { return _uid ? savedDelay(_uid) : 0; }
+- (void)setDelay:(float)ms {
+    if (!_uid) return;
+    saveSetting(@"delays", _uid, roundf(fminf(kMostDelay, fmaxf(0, ms))));
+    atomic_store(&gDelay, savedDelay(_uid));
+    [self showDelay];
+}
+- (void)slideDelay:(NSSlider *)s { [self setDelay:s.floatValue * kMostDelay]; }        // leaves the knob under the pointer
+- (void)stepDelay:(MenuRow *)row { [self setDelay:row.number ? self.delay + row.number : 0]; [self refresh]; }
+- (void)showDelay {
+    int ms = (int)self.delay;
+    _delayText.stringValue = ms ? [NSString stringWithFormat:@"Play %d ms later", ms] : @"No delay";
+    _delayItem.title = ms ? [NSString stringWithFormat:@"Sound Delay (%d ms)", ms] : @"Sound Delay (Off)";
+    _delayLess.enabled = _delayNone.enabled = _uid && ms > 0;
+    _delayMore.enabled = _uid && ms < kMostDelay;
+}
 - (void)choosePosition:(MenuRow *)row {
     [NSUserDefaults.standardUserDefaults setInteger:row.number forKey:kBarPosition];
     [self refresh];
@@ -1285,14 +1855,16 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
 - (void)startSchedule {
     [_scheduleTimer invalidate];
     _scheduleTimer = nil;
-    if (![NSUserDefaults.standardUserDefaults boolForKey:@"nightSchedule"]) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d boolForKey:@"nightSchedule"] && ![d boolForKey:@"secondSchedule"]) return;
     __weak App *weak = self;
     _scheduleTimer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:20] interval:20 repeats:YES
-                                                 block:^(NSTimer *t) { [weak runSchedule]; }];
+                                                 block:^(NSTimer *t) { [weak runSchedules]; }];
     _scheduleTimer.tolerance = 10;
     [NSRunLoop.mainRunLoop addTimer:_scheduleTimer forMode:NSRunLoopCommonModes];
-    [self runSchedule];
+    [self runSchedules];
 }
+- (void)runSchedules { [self runSchedule]; [self runSecondSchedule]; }
 
 - (void)runSchedule {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -1493,6 +2065,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
 - (void)menuDidClose:(NSMenu *)menu {
     _item.menu = nil;
     if (_scheduleEdited) [self applyScheduleNow];
+    if (_secondEdited) [self applySecondScheduleNow];
 }
 
 - (void)buildMenu {
@@ -1530,6 +2103,9 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _evenSlider = [self sliderFrom:0 action:@selector(slideEven:) centred:NO];
     _evenText = [NSTextField labelWithString:@"Strength: 50%"];
     _evenRow = [self addSlider:_evenSlider label:_evenText to:m];
+    _secondItem = [self add:@"Also Play On (Off)" action:NULL to:m];
+    _secondItem.submenu = [NSMenu new];
+    _secondItem.submenu.autoenablesItems = NO;
     _blackItem = [self add:@"Black Screen (Inactive)" action:NULL to:m];
     _blackItem.submenu = [NSMenu new];
     _blackItem.submenu.autoenablesItems = NO;
@@ -1538,6 +2114,19 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _keysBusy = [self add:@"Another app is using the volume keys" action:NULL to:m];
     _keysBusy.enabled = NO;
     [self add:@"Restart Audio" action:@selector(restart:) to:m];
+    _delayItem = [self add:@"Sound Delay (Off)" action:NULL to:m];
+    NSMenu *delayMenu = [NSMenu new];
+    delayMenu.autoenablesItems = NO;
+    _delaySlider = [self sliderFrom:0 action:@selector(slideDelay:) centred:NO];
+    _delayText = [NSTextField labelWithString:@"No delay"];
+    [self addSlider:_delaySlider label:_delayText to:delayMenu];
+    _delayLess = [self addRow:@"1 ms Less" action:@selector(stepDelay:) to:delayMenu];
+    _delayLess.number = -1;
+    _delayMore = [self addRow:@"1 ms More" action:@selector(stepDelay:) to:delayMenu];
+    _delayMore.number = 1;
+    _delayNone = [self addRow:@"No Delay" action:@selector(stepDelay:) to:delayMenu];
+    [self add:@"For sound that comes before the picture" action:NULL to:delayMenu].enabled = NO;
+    _delayItem.submenu = delayMenu;
     NSMenuItem *position = [self add:@"Volume Bar Position" action:NULL to:m];
     NSMenu *positionMenu = [NSMenu new];
     _positions = [NSMutableArray new];
@@ -1561,9 +2150,10 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     [self fitRows:_quickMenu];
     [self fitRows:scheduleMenu];
     [self fitRows:positionMenu];
+    [self fitRows:delayMenu];
 }
 
-- (void)menuWillOpen:(NSMenu *)menu { if (menu == _menu) [self listDisplays]; [self refresh]; [self updateKeys]; }
+- (void)menuWillOpen:(NSMenu *)menu { if (menu == _menu) { [self listDisplays]; [self listSeconds]; } [self refresh]; [self updateKeys]; }
 
 // The menu bar icon: a TV with a speaker cut out of its screen. Waves mean sound and a cross means muted. With
 // Night Mode on, a moon takes their place and muted becomes a line through the speaker.
@@ -1641,7 +2231,7 @@ static void drawIcon(CGContextRef c, BOOL muted, BOOL night) {            // on 
 - (void)refresh {
     BOOL on = _uid != nil, off = _muted || _level <= 0;
     if (_problem) _status.title = [NSString stringWithFormat:@"%@: %@", _name ?: @"Display", _problem];
-    else if (on) _status.title = [NSString stringWithFormat:@"%@: %@", _name,
+    else if (on) _status.title = [NSString stringWithFormat:@"%@: %@", _secondName ? [NSString stringWithFormat:@"%@ and %@", _name, _secondName] : _name,
                      _muted ? @"Muted" : [NSString stringWithFormat:@"%d%%", (int)lroundf(_level * 100)]];
     else _status.title = [NSString stringWithFormat:@"Not needed for %@", _name ?: @"this output"];
     _quickStatus.title = _status.title;
@@ -1683,6 +2273,11 @@ static void drawIcon(CGContextRef c, BOOL muted, BOOL night) {            // on 
     _balanceText.textColor = on ? NSColor.labelColor : NSColor.disabledControlTextColor;
     _mute.enabled = on;
     _mute.on = _muted;
+    _delaySlider.enabled = on;
+    _delaySlider.floatValue = self.delay / kMostDelay;
+    _delayText.textColor = on ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    [self showDelay];
+    [self showSecond];
     _permission.hidden = !(on && _suspicious);
     _keysBusy.hidden = !(on && gKeysBusy);
     for (MenuRow *row in _positions) row.on = row.number == barPosition();

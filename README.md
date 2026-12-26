@@ -45,6 +45,12 @@ The volume keys need no permission.
   <img src="docs/menu.png" width="537" alt="Night Mode Schedule open in the menu, turning on at 10:00 PM and off at 7:00 AM, with Even Out Volume too">
 
 - **Even Out Volume** makes quiet parts louder and loud parts quieter, so you can hear speech without reaching for the volume when the action starts. Windows calls this Loudness Equalization. Turn it on to show a slider for the strength; 0% changes nothing. It is off to begin with.
+- **Sound Delay** plays the sound up to 300 ms later, for when it comes before the picture. It can't help if the sound is already late. Each display remembers its own delay, and the volume keys still act at once.
+- **Also Play On** adds a second output, such as a USB DAC or another display. The volume keys, mute, Night Mode and Even Out Volume then work on both.
+  - It has its own level and delay. TVs tend to run a little late, so delay the other one until you hear a single sound.
+  - Play the same sound on both, or left on one and right on the other, for two displays side by side.
+  - It can join and drop out by itself at times you choose, such as playing by day and leaving only the TV at night. Add or drop it by hand and the schedule waits for its next time; click the schedule to go back to it at once.
+  - It starts quiet, runs at the display's sample rate, and drops out by itself if you unplug it. Devices with a microphone and AirPlay speakers can't be added.
 - **Black Screen** turns a display black while its sound keeps playing, for a TV that only has to be on to pass the audio along. On an OLED, black pixels are off, so it reduces the risk of burn-in. Choose the display from the list; the one playing the sound comes first. Your other displays keep working, so extend the desktop rather than mirroring it. Click the black display to bring it back. If every display is black, any key works too. Displays won't go to sleep by themselves while one is black. If you put the Mac to sleep, the picture returns when it wakes.
 - **Hide macOS Volume Bar** stops macOS showing its own bar as well. It only applies while the app is controlling a display; other outputs work as usual.
 - Choose where the on-screen bar appears under **Volume Bar Position** in the menu:
