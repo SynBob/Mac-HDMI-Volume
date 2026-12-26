@@ -1095,7 +1095,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     MenuRow *_quickNight, *_quickEven;
     NSMenuItem *_blackItem, *_scheduleItem;
     NSMutableArray<MenuRow *> *_blackRows;
-    MenuRow *_schedule;
+    MenuRow *_schedule, *_scheduleEven;
     NSSlider *_startSlider, *_endSlider;
     NSTextField *_startText, *_endText;
     NSTimer *_scheduleTimer;
@@ -1237,11 +1237,15 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     atomic_store(&gCutoff, (float)hz);
     _cutoffText.stringValue = _quickCutoffText.stringValue = [self cutoffLabel];   // leave the knob under the pointer
 }
-- (void)toggleEven:(id)sender {
-    [NSUserDefaults.standardUserDefaults setBool:evenOut() == 0 forKey:@"evenOut"];
+- (void)setEven:(BOOL)on {
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"evenOut"];
     atomic_store(&gEvenOn, evenOut());
-    note(evenOut() ? @"Even Out Volume on" : @"Even Out Volume off");
+    note(on ? @"Even Out Volume on" : @"Even Out Volume off");
     [self refresh];
+}
+- (void)toggleEven:(id)sender {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"evenBySchedule"];    // chosen by hand, so the schedule leaves it alone
+    [self setEven:evenOut() == 0];
 }
 - (void)slideEven:(NSSlider *)s {                            // to the nearest 5%
     [NSUserDefaults.standardUserDefaults setDouble:round(s.doubleValue * 20) / 20 forKey:@"evenAmount"];
@@ -1297,9 +1301,23 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     int action = scheduleAction(nightStart(), nightEnd(), now, (time_t)[d doubleForKey:@"nightHandled"]);
     if (action < 0) return;
     [d setDouble:(double)now forKey:@"nightHandled"];
+    [self scheduleEven:action];
     if ((nightMode() != 0) == action) return;
     note(action ? @"schedule: Night Mode on" : @"schedule: Night Mode off");
     [self toggleNight:nil];
+}
+
+// Even Out Volume can come on with Night Mode. In the morning it goes off again, but only if the schedule turned it on.
+- (void)scheduleEven:(BOOL)night {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL ours = [d boolForKey:@"evenBySchedule"], wanted = night && [d boolForKey:@"nightEven"];
+    if (wanted && !evenOut()) {
+        [d setBool:YES forKey:@"evenBySchedule"];
+        [self setEven:YES];
+    } else if (!wanted && ours) {
+        [d removeObjectForKey:@"evenBySchedule"];
+        [self setEven:NO];
+    }
 }
 
 // Switching the schedule on, or changing its times, applies it to the present moment.
@@ -1312,7 +1330,17 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
 - (void)toggleSchedule:(id)sender {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d setBool:![d boolForKey:@"nightSchedule"] forKey:@"nightSchedule"];
+    if (![d boolForKey:@"nightSchedule"]) [d removeObjectForKey:@"evenBySchedule"];     // leave things as they are now
     [self applyScheduleNow];
+    [self refresh];
+}
+
+- (void)toggleScheduleEven:(id)sender {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setBool:![d boolForKey:@"nightEven"] forKey:@"nightEven"];
+    // Applies straight away during the night, and leaves Night Mode itself alone.
+    time_t now = time(NULL);
+    [self scheduleEven:nightMode() && lastTime(nightStart(), now) > lastTime(nightEnd(), now)];
     [self refresh];
 }
 
@@ -1468,7 +1496,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
 }
 
 - (void)buildMenu {
-    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSMenu *m = _menu = [NSMenu new];
     m.autoenablesItems = NO;
     m.delegate = self;
@@ -1496,6 +1524,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _endSlider = [self sliderFrom:0 action:@selector(slideTime:) centred:NO];
     _endText = [NSTextField labelWithString:@"Off at"];
     [self addSlider:_endSlider label:_endText to:scheduleMenu];
+    _scheduleEven = [self addRow:@"Even Out Volume Too" action:@selector(toggleScheduleEven:) to:scheduleMenu];
     _scheduleItem.submenu = scheduleMenu;
     _even = [self addRow:@"Even Out Volume (Inactive)" action:@selector(toggleEven:) to:m];
     _evenSlider = [self sliderFrom:0 action:@selector(slideEven:) centred:NO];
@@ -1536,26 +1565,76 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
 
 - (void)menuWillOpen:(NSMenu *)menu { if (menu == _menu) [self listDisplays]; [self refresh]; [self updateKeys]; }
 
-// The menu bar icon. With Night Mode on, a small moon takes the place of the sound waves.
-- (NSImage *)iconMuted:(BOOL)muted night:(BOOL)night {
-    if (!night)
-        return [NSImage imageWithSystemSymbolName:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill"
-                         accessibilityDescription:@"HDMI Volume"];
-    NSImage *(^symbol)(NSString *, CGFloat) = ^NSImage *(NSString *name, CGFloat size) {
-        return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
-            imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]];
+// The menu bar icon: a TV with a speaker cut out of its screen. Waves mean sound and a cross means muted. With
+// Night Mode on, a moon takes their place and muted becomes a line through the speaker.
+static void drawIcon(CGContextRef c, BOOL muted, BOOL night) {            // on a grid of 21 by 16.6, from the top left
+    const CGFloat y = 7.25;
+    void (^line)(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = ^(CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, CGFloat width) {
+        CGContextSetLineWidth(c, width);
+        CGContextMoveToPoint(c, x1, y1);
+        CGContextAddLineToPoint(c, x2, y2);
+        CGContextStrokePath(c);
     };
-    NSImage *speaker = symbol(muted ? @"speaker.slash.fill" : @"speaker.fill", 14), *moon = symbol(@"moon.fill", 9);
-    NSSize s = speaker.size, m = moon.size;
-    CGFloat overlap = muted ? 4 : 0, height = fmax(s.height, 16);
-    NSImage *icon = [NSImage imageWithSize:NSMakeSize(s.width + m.width - overlap, height) flipped:NO
-                            drawingHandler:^BOOL(NSRect r) {
-        [speaker drawInRect:NSMakeRect(0, (height - s.height) / 2, s.width, s.height)];
-        [moon drawInRect:NSMakeRect(s.width - overlap, height - m.height, m.width, m.height)];
+    CGContextSetGrayFillColor(c, 0, 1);
+    CGContextSetGrayStrokeColor(c, 0, 1);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    CGPathRef screen = CGPathCreateWithRoundedRect(CGRectMake(0, 0.5, 21, 13.5), 3, 3, NULL);
+    CGContextAddPath(c, screen);
+    CGContextFillPath(c);
+    CGPathRelease(screen);
+    line(6.5, 15.8, 14.5, 15.8, 1.6);                      // the stand
+
+    CGContextSetBlendMode(c, kCGBlendModeClear);           // from here on, cut out of the screen
+    const CGFloat x = night ? 8.6 : 10.6;                  // the front of the speaker
+    const CGPoint speaker[] = { { x - 4.5, y - 1.3 }, { x - 2.8, y - 1.3 }, { x - 0.3, y - 3.4 },
+                                { x - 0.3, y + 3.4 }, { x - 2.8, y + 1.3 }, { x - 4.5, y + 1.3 } };
+    CGContextSetLineWidth(c, 0.7);
+    CGContextAddLines(c, speaker, 6);
+    CGContextClosePath(c);
+    CGContextDrawPath(c, kCGPathFillStroke);
+    if (night) {
+        // A crescent: most of one circle, then back along the edge of another that bites into it.
+        const CGFloat mx = 13.6, r = 3.1, bx = r * 0.52, by = r * -0.40, br = r * 0.80, d = hypot(bx, by);
+        const CGFloat to = atan2(by, bx), along = (r * r - br * br + d * d) / (2 * d), up = sqrt(r * r - along * along);
+        const CGFloat outer = acos(along / r), inner = atan2(up, along - d);
+        CGContextAddArc(c, mx, y, r, to + outer, to - outer + 2 * M_PI, 0);
+        CGContextAddArc(c, mx + bx, y + by, br, to - inner, to + inner - 2 * M_PI, 1);
+        CGContextClosePath(c);
+        CGContextFillPath(c);
+        if (muted) {
+            CGContextSetBlendMode(c, kCGBlendModeNormal);  // clear some space around the line
+            line(3.6, y - 3.6, 9.6, y + 3.6, 3.2);
+            CGContextSetBlendMode(c, kCGBlendModeClear);
+            line(3.9, y - 3.8, 9.6, y + 3.8, 1.2);
+        }
+    } else if (muted) {
+        line(12.5, y - 1.8, 16.1, y + 1.8, 1.3);
+        line(12.5, y + 1.8, 16.1, y - 1.8, 1.3);
+    } else {
+        CGContextSetLineWidth(c, 1.25);
+        for (int i = 0; i < 2; i++) {
+            CGContextAddArc(c, x - 0.3, y, 2.06 + 1.96 * i, -0.75, 0.75, 0);
+            CGContextStrokePath(c);
+        }
+    }
+}
+
+- (NSImage *)iconMuted:(BOOL)muted night:(BOOL)night {
+    const CGFloat scale = 0.9;
+    NSImage *icon = [NSImage imageWithSize:NSMakeSize(19, 15) flipped:YES drawingHandler:^BOOL(NSRect r) {
+        CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+        CGContextSaveGState(c);
+        CGContextScaleCTM(c, scale, scale);
+        CGContextBeginTransparencyLayer(c, NULL);          // so that cutting out affects only the icon
+        drawIcon(c, muted, night);
+        CGContextEndTransparencyLayer(c);
+        CGContextRestoreGState(c);
         return YES;
     }];
-    icon.template = YES;                       // macOS colours it to suit the menu bar
-    icon.accessibilityDescription = @"HDMI Volume, Night Mode active";
+    icon.template = YES;                                   // macOS colours it to suit the menu bar
+    icon.accessibilityDescription = [NSString stringWithFormat:@"HDMI Volume%@%@", muted ? @", muted" : @"",
+                                     night ? @", Night Mode active" : @""];
     return icon;
 }
 
@@ -1587,6 +1666,8 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     _evenSlider.floatValue = _quickEvenSlider.floatValue = evenAmount();
     BOOL scheduled = [NSUserDefaults.standardUserDefaults boolForKey:@"nightSchedule"];
     _schedule.on = scheduled;
+    _scheduleEven.enabled = scheduled;
+    _scheduleEven.on = [NSUserDefaults.standardUserDefaults boolForKey:@"nightEven"];
     _scheduleItem.title = scheduled ? @"Night Mode Schedule (Active)" : @"Night Mode Schedule (Inactive)";
     _startSlider.enabled = _endSlider.enabled = scheduled;
     _startText.textColor = _endText.textColor = scheduled ? NSColor.labelColor : NSColor.disabledControlTextColor;
@@ -1607,10 +1688,7 @@ static CGDirectDisplayID displayOf(NSScreen *s) { return [s.deviceDescription[@"
     for (MenuRow *row in _positions) row.on = row.number == barPosition();
     _hideMac.on = ![NSUserDefaults.standardUserDefaults boolForKey:@"showMacBar"];
     _login.on = self.opensAtLogin;
-    BOOL night = on && nightMode();
-    CGFloat length = night ? NSVariableStatusItemLength : NSSquareStatusItemLength;   // the moon needs more room
-    if (_item.length != length) _item.length = length;
-    _item.button.image = [self iconMuted:on && off night:night];
+    _item.button.image = [self iconMuted:on && off night:on && nightMode()];
     _item.button.appearsDisabled = !on;
 }
 

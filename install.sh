@@ -124,4 +124,4 @@ else
   ditto "$NEW" "$APP"
 fi
 open "$APP"
-echo "Installed to $(dirname "$APP") and opened. Look for the speaker icon in the menu bar."
+echo "Installed to $(dirname "$APP") and opened. Look for the TV icon in the menu bar."
